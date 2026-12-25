@@ -16,12 +16,12 @@ import java.util.Locale
  * 更新模块的 URL 白名单校验器。
  *
  * - 强制 HTTPS 协议，拒绝 userinfo、反斜杠、非标准端口及路径穿越。
- * - 发布页 URL 限定在 `https://github.com/xihale/easytier-android/...`。
+ * - 发布页 URL 限定在 `https://github.com/aishan224/easytier-android/...`。
  * - APK 与校验和下载/重定向 URL 限定在 GitHub Release 官方白名单域名内。
  */
 internal object UpdateUrlValidator {
     private const val GITHUB_HOST = "github.com"
-    private const val REPO_PATH_PREFIX = "/xihale/easytier-android/"
+    private const val REPO_PATH_PREFIX = "/${UpdateChecker.REPO}/"
 
     private val ALLOWED_DOWNLOAD_HOSTS =
         setOf(

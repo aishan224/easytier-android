@@ -36,7 +36,7 @@ class VersionCompareTest {
 
     @Test
     fun `selectApkAsset prefers arm64-v8a apk and ignores non-apk assets`() {
-        val base = "https://github.com/xihale/easytier-android/releases/download/v0.2.6"
+        val base = "https://github.com/aishan224/easytier-android/releases/download/v0.2.6"
         val assets =
             listOf(
                 GithubAsset("checksums.sha256", "$base/checksums.sha256", 128),

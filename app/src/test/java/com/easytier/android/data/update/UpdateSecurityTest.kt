@@ -33,12 +33,12 @@ class UpdateSecurityTest {
     fun `isValidReleasePageUrl accepts only https github repo release pages`() {
         assertTrue(
             UpdateUrlValidator.isValidReleasePageUrl(
-                "https://github.com/xihale/easytier-android/releases/tag/v0.2.6",
+                "https://github.com/aishan224/easytier-android/releases/tag/v0.2.6",
             ),
         )
         assertTrue(
             UpdateUrlValidator.isValidReleasePageUrl(
-                "https://GITHUB.COM/xihale/easytier-android/releases/latest",
+                "https://GITHUB.COM/aishan224/easytier-android/releases/latest",
             ),
         )
 
@@ -47,22 +47,22 @@ class UpdateSecurityTest {
             listOf(
                 "",
                 "   ",
-                "http://github.com/xihale/easytier-android/releases/tag/v0.2.6",
+                "http://github.com/aishan224/easytier-android/releases/tag/v0.2.6",
                 "http://127.0.0.1:8080/release-page",
                 "file:///etc/passwd",
                 "javascript:alert(1)",
-                "intent://github.com/xihale/easytier-android/releases",
-                "https://user:pass@github.com/xihale/easytier-android/releases/tag/v0.2.6",
-                "https://github.com@evil.com/xihale/easytier-android/releases/tag/v0.2.6",
-                "https://evil.com/xihale/easytier-android/releases/tag/v0.2.6",
-                "https://objects.githubusercontent.com/xihale/easytier-android/releases/tag/v0.2.6",
+                "intent://github.com/aishan224/easytier-android/releases",
+                "https://user:pass@github.com/aishan224/easytier-android/releases/tag/v0.2.6",
+                "https://github.com@evil.com/aishan224/easytier-android/releases/tag/v0.2.6",
+                "https://evil.com/aishan224/easytier-android/releases/tag/v0.2.6",
+                "https://objects.githubusercontent.com/aishan224/easytier-android/releases/tag/v0.2.6",
                 "https://github.com/other/repo/releases/tag/v0.2.6",
-                "https://github.com/xihale/easytier-android-evil/releases/tag/v0.2.6",
-                "https://github.com/xihale/easytier-android/../../other/repo",
-                "https://github.com/xihale/easytier-android/%2e%2e/other",
-                "https://github.com:8443/xihale/easytier-android/releases/tag/v0.2.6",
-                "https://github.com./xihale/easytier-android/releases/tag/v0.2.6",
-                "https://github.com\\@evil.com/xihale/easytier-android/releases",
+                "https://github.com/aishan224/easytier-android-evil/releases/tag/v0.2.6",
+                "https://github.com/aishan224/easytier-android/../../other/repo",
+                "https://github.com/aishan224/easytier-android/%2e%2e/other",
+                "https://github.com:8443/aishan224/easytier-android/releases/tag/v0.2.6",
+                "https://github.com./aishan224/easytier-android/releases/tag/v0.2.6",
+                "https://github.com\\@evil.com/aishan224/easytier-android/releases",
             )
         for (url in rejected) {
             assertFalse("Expected release URL to be rejected: $url", UpdateUrlValidator.isValidReleasePageUrl(url))
@@ -73,7 +73,7 @@ class UpdateSecurityTest {
     fun `isValidDownloadUrl accepts allowlisted GitHub HTTPS hosts and rejects others`() {
         val allowed =
             listOf(
-                "https://github.com/xihale/easytier-android/releases/download/v0.2.6/EasyTierAndroid-0.2.6-arm64-v8a.apk",
+                "https://github.com/aishan224/easytier-android/releases/download/v0.2.6/EasyTierAndroid-0.2.6-arm64-v8a.apk",
                 "https://objects.githubusercontent.com/github-production-release-asset-2e65be/12345/abc",
                 "https://release-assets.githubusercontent.com/github-production-release-asset/12345/abc",
                 "https://github-releases.githubusercontent.com/12345/abc?sig=xyz",
@@ -85,7 +85,7 @@ class UpdateSecurityTest {
         val rejected =
             listOf(
                 "http://127.0.0.1:8080/start/EasyTierAndroid-9.9.9-arm64-v8a.apk",
-                "http://github.com/xihale/easytier-android/releases/download/v0.2.6/app.apk",
+                "http://github.com/aishan224/easytier-android/releases/download/v0.2.6/app.apk",
                 "http://objects.githubusercontent.com/12345/app.apk",
                 "https://example.com/app.apk",
                 "https://objects.githubusercontent.com.evil.com/app.apk",
@@ -137,7 +137,7 @@ class UpdateSecurityTest {
             """
             {
               "tag_name": "v9.9.9",
-              "html_url": "https://evil.com/xihale/easytier-android/releases/tag/v9.9.9",
+              "html_url": "https://evil.com/aishan224/easytier-android/releases/tag/v9.9.9",
               "body": "notes",
               "assets": []
             }
@@ -152,18 +152,18 @@ class UpdateSecurityTest {
             """
             {
               "tag_name": "v0.3.0",
-              "html_url": "https://github.com/xihale/easytier-android/releases/tag/v0.3.0",
+              "html_url": "https://github.com/aishan224/easytier-android/releases/tag/v0.3.0",
               "body": "release notes",
               "assets": [
                 {
                   "name": "EasyTierAndroid-0.3.0-arm64-v8a.apk",
-                  "browser_download_url": "https://github.com/xihale/easytier-android/releases/download/v0.3.0/EasyTierAndroid-0.3.0-arm64-v8a.apk",
+                  "browser_download_url": "https://github.com/aishan224/easytier-android/releases/download/v0.3.0/EasyTierAndroid-0.3.0-arm64-v8a.apk",
                   "size": 123456,
                   "digest": "sha256:$expectedHash"
                 },
                 {
                   "name": "EasyTierAndroid-0.3.0-arm64-v8a.apk.sha256",
-                  "browser_download_url": "https://github.com/xihale/easytier-android/releases/download/v0.3.0/EasyTierAndroid-0.3.0-arm64-v8a.apk.sha256",
+                  "browser_download_url": "https://github.com/aishan224/easytier-android/releases/download/v0.3.0/EasyTierAndroid-0.3.0-arm64-v8a.apk.sha256",
                   "size": 100
                 }
               ]
@@ -173,7 +173,7 @@ class UpdateSecurityTest {
         assertEquals("0.3.0", result.info.version)
         assertEquals(expectedHash, result.info.apkSha256)
         assertEquals(
-            "https://github.com/xihale/easytier-android/releases/download/v0.3.0/EasyTierAndroid-0.3.0-arm64-v8a.apk.sha256",
+            "https://github.com/aishan224/easytier-android/releases/download/v0.3.0/EasyTierAndroid-0.3.0-arm64-v8a.apk.sha256",
             result.info.apkChecksumUrl,
         )
     }
@@ -245,7 +245,7 @@ class UpdateSecurityTest {
     fun `downloadWithRedirects rejects redirect downgrade to http or untrusted host`() =
         runBlocking {
             val cacheDir = tempFolder.newFolder("cache-redirect")
-            val initialUrl = "https://github.com/xihale/easytier-android/releases/download/v9.9.9/EasyTierAndroid-9.9.9-arm64-v8a.apk"
+            val initialUrl = "https://github.com/aishan224/easytier-android/releases/download/v9.9.9/EasyTierAndroid-9.9.9-arm64-v8a.apk"
             val badTargets =
                 listOf(
                     302 to "http://127.0.0.1:8080/payload.apk",
@@ -295,7 +295,7 @@ class UpdateSecurityTest {
             val cacheDir = tempFolder.newFolder("cache-sha-mismatch")
             val apkBytes = "fake-apk-payload".toByteArray()
             val wrongSha256 = "0".repeat(64)
-            val initialUrl = "https://github.com/xihale/easytier-android/releases/download/v0.3.0/EasyTierAndroid-0.3.0-arm64-v8a.apk"
+            val initialUrl = "https://github.com/aishan224/easytier-android/releases/download/v0.3.0/EasyTierAndroid-0.3.0-arm64-v8a.apk"
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             try {
                 val updater =
@@ -311,7 +311,7 @@ class UpdateSecurityTest {
                 updater.startDownload(
                     ReleaseInfo(
                         version = "0.3.0",
-                        url = "https://github.com/xihale/easytier-android/releases/tag/v0.3.0",
+                        url = "https://github.com/aishan224/easytier-android/releases/tag/v0.3.0",
                         notes = null,
                         apkUrl = initialUrl,
                         apkSize = apkBytes.size.toLong(),
@@ -336,7 +336,7 @@ class UpdateSecurityTest {
             val cacheDir = tempFolder.newFolder("cache-signer-fail")
             val apkBytes = "valid-sha-but-wrong-signer".toByteArray()
             val expectedSha256 = sha256Hex(apkBytes)
-            val initialUrl = "https://github.com/xihale/easytier-android/releases/download/v0.3.0/EasyTierAndroid-0.3.0-arm64-v8a.apk"
+            val initialUrl = "https://github.com/aishan224/easytier-android/releases/download/v0.3.0/EasyTierAndroid-0.3.0-arm64-v8a.apk"
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             try {
                 val updater =
@@ -352,7 +352,7 @@ class UpdateSecurityTest {
                 updater.startDownload(
                     ReleaseInfo(
                         version = "0.3.0",
-                        url = "https://github.com/xihale/easytier-android/releases/tag/v0.3.0",
+                        url = "https://github.com/aishan224/easytier-android/releases/tag/v0.3.0",
                         notes = null,
                         apkUrl = initialUrl,
                         apkSize = apkBytes.size.toLong(),
@@ -376,7 +376,7 @@ class UpdateSecurityTest {
             val cacheDir = tempFolder.newFolder("cache-happy")
             val apkBytes = "verified-apk-content".toByteArray()
             val expectedSha256 = sha256Hex(apkBytes)
-            val apkUrl = "https://github.com/xihale/easytier-android/releases/download/v0.3.0/EasyTierAndroid-0.3.0-arm64-v8a.apk"
+            val apkUrl = "https://github.com/aishan224/easytier-android/releases/download/v0.3.0/EasyTierAndroid-0.3.0-arm64-v8a.apk"
             val redirectTarget = "https://objects.githubusercontent.com/github-production-release-asset/12345/apk"
             val checksumUrl = "$apkUrl.sha256"
             val checksumBody = "$expectedSha256  EasyTierAndroid-0.3.0-arm64-v8a.apk\n".toByteArray()
@@ -416,7 +416,7 @@ class UpdateSecurityTest {
                 updater.startDownload(
                     ReleaseInfo(
                         version = "0.3.0",
-                        url = "https://github.com/xihale/easytier-android/releases/tag/v0.3.0",
+                        url = "https://github.com/aishan224/easytier-android/releases/tag/v0.3.0",
                         notes = null,
                         apkUrl = apkUrl,
                         apkSize = apkBytes.size.toLong(),

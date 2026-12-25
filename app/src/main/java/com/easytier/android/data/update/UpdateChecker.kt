@@ -22,7 +22,7 @@ import java.util.concurrent.TimeUnit
  *
  * - 零额外依赖：复用已有的 kotlinx-serialization + java.net.HttpURLConnection。
  * - 自动检查在应用冷启动时静默运行，失败不上报。
- * - 更新源为本仓库的 GitHub 发布页：xihale/easytier-android。
+ * - 更新源为本仓库的 GitHub 发布页：aishan224/easytier-android。
  */
 class UpdateChecker(
     private val settingsRepository: com.easytier.android.data.store.SettingsRepository,
@@ -144,7 +144,7 @@ class UpdateChecker(
     }
 
     internal companion object {
-        const val REPO = "xihale/easytier-android"
+        const val REPO = "aishan224/easytier-android"
         const val MAX_RESPONSE_BYTES = 256 * 1024
         val json =
             Json {

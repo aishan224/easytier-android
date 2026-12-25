@@ -286,9 +286,9 @@ class ApkUpdaterTest {
             updater.startDownload(
                 ReleaseInfo(
                     version = "0.2.6",
-                    url = "https://github.com/xihale/easytier-android/releases/tag/v0.2.6",
+                    url = "https://github.com/aishan224/easytier-android/releases/tag/v0.2.6",
                     notes = "Test release",
-                    apkUrl = "https://github.com/xihale/easytier-android/releases/download/v0.2.6/app.apk",
+                    apkUrl = "https://github.com/aishan224/easytier-android/releases/download/v0.2.6/app.apk",
                     apkSize = apkFile.length(),
                     apkSha256 = apkSha256,
                 ),
@@ -313,13 +313,13 @@ class ApkUpdaterTest {
 
     private fun testReleaseInfo(
         version: String = "0.3.0",
-        apkUrl: String = "https://github.com/xihale/easytier-android/releases/download/v$version/EasyTierAndroid-$version-arm64-v8a.apk",
+        apkUrl: String = "https://github.com/aishan224/easytier-android/releases/download/v$version/EasyTierAndroid-$version-arm64-v8a.apk",
         apkSize: Long = 1024L,
         apkSha256: String? = "a".repeat(64),
         apkChecksumUrl: String? = null,
     ) = ReleaseInfo(
         version = version,
-        url = "https://github.com/xihale/easytier-android/releases/tag/v$version",
+        url = "https://github.com/aishan224/easytier-android/releases/tag/v$version",
         notes = null,
         apkUrl = apkUrl,
         apkSize = apkSize,
@@ -427,7 +427,7 @@ class ApkUpdaterTest {
     @Test
     fun `startDownload emits ChecksumMissing when checksum file is invalid`() =
         runBlocking {
-            val checksumUrl = "https://github.com/xihale/easytier-android/releases/download/v0.3.0/SHA256SUMS"
+            val checksumUrl = "https://github.com/aishan224/easytier-android/releases/download/v0.3.0/SHA256SUMS"
             val updater =
                 ApkUpdater(
                     cacheDirProvider = { tempDir.root },

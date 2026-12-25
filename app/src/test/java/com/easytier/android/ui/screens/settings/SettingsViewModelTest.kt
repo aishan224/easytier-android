@@ -88,7 +88,7 @@ class SettingsViewModelTest {
             val newerRelease =
                 ReleaseInfo(
                     version = "0.4.0",
-                    url = "https://github.com/xihale/easytier-android/releases/tag/v0.4.0",
+                    url = "https://github.com/aishan224/easytier-android/releases/tag/v0.4.0",
                     notes = "Release notes",
                 )
             val vm =
