@@ -26,7 +26,16 @@ fun runGit(vararg args: String): String? =
 
 val appVersion: Pair<String, Int> =
     run {
-        val describe = runGit("describe", "--tags", "--long", "--dirty", "--always")
+        val describe =
+            runGit(
+                "describe",
+                "--tags",
+                "--match",
+                "v*",
+                "--long",
+                "--dirty",
+                "--always",
+            )
         val match =
             Regex("""^v?(\d+)\.(\d+)\.(\d+)(?:-(?:alpha|beta|rc)(?:\.\d+)?)?(?:-(\d+)-g[0-9a-f]+)?(-dirty)?$""")
                 .find(describe.orEmpty())
