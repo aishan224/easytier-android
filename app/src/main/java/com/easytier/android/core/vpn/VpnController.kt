@@ -526,6 +526,8 @@ class VpnController internal constructor(
 
     /** 已下发给系统 VPN 的 TUN 规格快照：用于无锁幂等比对，仅在 IP/路由/MTU 变化时热更新。 */
     private val establishedTunSpecs = ConcurrentHashMap<String, TunSpec>()
+    private val nextInstanceGeneration = AtomicLong(0L)
+    private val instanceGenerations = ConcurrentHashMap<String, Long>()
 
     /** 上次规划 TUN 的拓扑输入快照：避免 2s 流量计数刷新时反复执行 [TunRoutePlanner.plan]。 */
     private val lastTunPlanInputs = ConcurrentHashMap<String, TunPlanInputSnapshot>()
@@ -867,7 +869,10 @@ class VpnController internal constructor(
                     if (vpnEnabled && updates != null) {
                         updates.forEach { update ->
                             val currentConfig = runningConfigs[update.name] ?: return@forEach
-                            if (currentConfig == update.config) {
+                            val currentGeneration = instanceGenerations[update.name] ?: 0L
+                            if (currentConfig == update.config &&
+                                currentGeneration == update.spec.instanceGeneration
+                            ) {
                                 applyTunSpecLocked(update.name, update.spec)
                             } else {
                                 reconcileTunLocked(update.name, update.info)
@@ -886,6 +891,7 @@ class VpnController internal constructor(
         val routes: List<Route>,
         val planned: TunSpec?,
         val splitTunnel: SplitTunnelOptions = SplitTunnelOptions(),
+        val instanceGeneration: Long = 0L,
     ) {
         private data class RoutePlanKey(
             val ipv4Addr: Ipv4Inet?,
@@ -897,7 +903,9 @@ class VpnController internal constructor(
             config: NetworkConfig,
             info: NetworkInstanceRunningInfo,
             splitTunnel: SplitTunnelOptions = SplitTunnelOptions(),
+            instanceGeneration: Long = 0L,
         ): Boolean {
+            if (this.instanceGeneration != instanceGeneration) return false
             if (this.splitTunnel != splitTunnel) return false
             if (this.config != config) return false
             if (this.virtualIpv4 != info.myNodeInfo?.virtualIpv4) return false
@@ -948,9 +956,10 @@ class VpnController internal constructor(
         for ((name, state) in states) {
             val info = (state as? InstanceState.Running)?.info ?: continue
             val config = runningConfigs[name] ?: continue
+            val generation = instanceGenerations[name] ?: 0L
             val cached = lastTunPlanInputs[name]
             val planned =
-                if (cached != null && cached.matches(config, info, currentSplitTunnel)) {
+                if (cached != null && cached.matches(config, info, currentSplitTunnel, generation)) {
                     cached.planned
                 } else {
                     TunRoutePlanner
@@ -961,6 +970,7 @@ class VpnController internal constructor(
                             splitTunnelMode = currentSplitTunnel.mode,
                             splitTunnelApps = currentSplitTunnel.apps,
                             selfPackageName = selfPackageName,
+                            instanceGeneration = generation,
                         ).also {
                             lastTunPlanInputs[name] =
                                 TunPlanInputSnapshot(
@@ -969,6 +979,7 @@ class VpnController internal constructor(
                                     routes = info.routes,
                                     planned = it,
                                     splitTunnel = currentSplitTunnel,
+                                    instanceGeneration = generation,
                                 )
                         }
                 }
@@ -987,6 +998,7 @@ class VpnController internal constructor(
     ) {
         if (!vpnEnabled) return
         val config = runningConfigs[name] ?: return
+        val generation = instanceGenerations[name] ?: 0L
         val currentSplitTunnel = splitTunnelOptions
         val planned =
             TunRoutePlanner.plan(
@@ -996,6 +1008,7 @@ class VpnController internal constructor(
                 splitTunnelMode = currentSplitTunnel.mode,
                 splitTunnelApps = currentSplitTunnel.apps,
                 selfPackageName = selfPackageName,
+                instanceGeneration = generation,
             ) ?: return
         lastTunPlanInputs[name] =
             TunPlanInputSnapshot(
@@ -1004,6 +1017,7 @@ class VpnController internal constructor(
                 routes = info.routes,
                 planned = planned,
                 splitTunnel = currentSplitTunnel,
+                instanceGeneration = generation,
             )
         applyTunSpecLocked(name, planned)
     }
@@ -1077,7 +1091,9 @@ class VpnController internal constructor(
                     return
                 }
             runningConfigs[name] = finalConfig
+            instanceGenerations[name] = nextInstanceGeneration.incrementAndGet()
             establishedTunSpecs.remove(name)
+            lastTunPlanInputs.remove(name)
             scheduleConnectWatchdog(name, finalConfig)
             connectivityMonitor.triggerDiscoveryBurst()
             if (!vpnEnabled && isServiceActive()) {
@@ -1224,6 +1240,7 @@ class VpnController internal constructor(
                 if (result != null && result.isSuccess) {
                     runningNetworks[name] = planned.network
                     runningConfigs[name] = planned.finalConfig
+                    instanceGenerations[name] = nextInstanceGeneration.incrementAndGet()
                     establishedTunSpecs.remove(name)
                     lastTunPlanInputs.remove(name)
                     scheduleConnectWatchdog(name, planned.finalConfig)
@@ -1330,6 +1347,7 @@ class VpnController internal constructor(
         }
         runningNetworks.remove(name)
         runningConfigs.remove(name)
+        instanceGenerations.remove(name)
         establishedTunSpecs.remove(name)
         lastTunPlanInputs.remove(name)
     }
@@ -2103,6 +2121,7 @@ class VpnController internal constructor(
         recoveryAttempts.clear()
         runningNetworks.clear()
         runningConfigs.clear()
+        instanceGenerations.clear()
         establishedTunSpecs.clear()
         lastTunPlanInputs.clear()
     }

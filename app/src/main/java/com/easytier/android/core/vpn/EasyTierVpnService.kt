@@ -63,6 +63,7 @@ class EasyTierVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         createNotificationChannel(
             channelId = CHANNEL_ID,
             nameRes = R.string.vpn_channel_name,
@@ -82,7 +83,7 @@ class EasyTierVpnService : VpnService() {
                 startGate.clearPendingStart()
                 stopVpn()
                 stopAllExternally(TAG)
-                stopSelf()
+                stopForegroundAndSelf()
                 return START_NOT_STICKY
             }
 
@@ -91,14 +92,14 @@ class EasyTierVpnService : VpnService() {
                 enterForeground(getString(R.string.vpn_state_stopping))
                 startGate.clearPendingStart()
                 stopVpn()
-                stopSelf()
+                stopForegroundAndSelf()
                 return START_NOT_STICKY
             }
         }
         if (startGate.consumePendingStop()) {
             enterForeground(getString(R.string.vpn_state_stopping))
             stopVpn()
-            stopSelf()
+            stopForegroundAndSelf()
             return START_NOT_STICKY
         }
 
@@ -112,6 +113,7 @@ class EasyTierVpnService : VpnService() {
                 ?: TunRoutePlanner.DEFAULT_MTU
         val splitModeRaw = intent?.getStringExtra(EXTRA_SPLIT_TUNNEL_MODE)
         val splitAppsRaw = intent?.getStringArrayListExtra(EXTRA_SPLIT_TUNNEL_APPS).orEmpty()
+        val instanceGeneration = intent?.getLongExtra(EXTRA_INSTANCE_GENERATION, 0L) ?: 0L
         val (splitMode, splitApps) =
             TunRoutePlanner.normalizeSplitTunnel(
                 mode = SplitTunnelMode.fromWireValue(splitModeRaw),
@@ -143,10 +145,14 @@ class EasyTierVpnService : VpnService() {
                 enterForeground(getString(R.string.vpn_state_running, activeSpec.instanceName))
                 return START_STICKY
             }
-            stopped = false
+            val previousRecovery =
+                synchronized(fdLock) {
+                    stopped = false
+                    recoveryJob.also { recoveryJob = null }
+                }
+            previousRecovery?.cancel()
             enterForeground(getString(R.string.vpn_state_starting))
-            recoveryJob?.cancel()
-            recoveryJob =
+            val newRecoveryJob =
                 scope.launch {
                     val recovered =
                         runCatching {
@@ -160,11 +166,20 @@ class EasyTierVpnService : VpnService() {
                         stopSelf()
                     }
                 }
+            val cancelNewRecovery =
+                synchronized(fdLock) {
+                    if (stopped) {
+                        true
+                    } else {
+                        recoveryJob = newRecoveryJob
+                        false
+                    }
+                }
+            if (cancelNewRecovery) {
+                newRecoveryJob.cancel()
+            }
             return START_STICKY
         }
-
-        recoveryJob?.cancel()
-        recoveryJob = null
 
         val targetSpec =
             TunSpec(
@@ -176,29 +191,38 @@ class EasyTierVpnService : VpnService() {
                 mtu = mtu.coerceIn(TunRoutePlanner.MIN_MTU, TunRoutePlanner.MAX_MTU),
                 splitTunnelMode = splitMode,
                 splitTunnelApps = splitApps,
+                instanceGeneration = instanceGeneration,
             )
-        // 服务已建立相同规格 TUN 且处于前台运行时，跳过重复重建与通知 IPC；冷启动仍立即调用 startForeground
+        // 服务已建立相同规格且同引擎代次的 TUN 时，跳过重复重建；仍需履行 startForeground 契约以清掉 startGate 待启动态
         val alreadyApplied =
             synchronized(fdLock) {
                 !stopped && vpnInterface != null && appliedSpec == targetSpec
             }
         if (alreadyApplied) {
+            enterForeground(getString(R.string.vpn_state_running, name))
             return START_STICKY
         }
 
-        stopped = false
+        val previousApply: Job?
+        val previousRecovery: Job?
+        synchronized(fdLock) {
+            stopped = false
+            previousApply = applyJob.also { applyJob = null }
+            previousRecovery = recoveryJob.also { recoveryJob = null }
+        }
+        previousRecovery?.cancel()
+        previousApply?.cancel()
         enterForeground(getString(R.string.vpn_state_running, name))
 
-        applyJob?.cancel()
-        applyJob =
+        val newApplyJob =
             scope.launch {
                 tunMutex.withLock {
                     if (stopped || !isActive) return@withLock
-                    val alreadyApplied =
+                    val specAlreadyApplied =
                         synchronized(fdLock) {
-                            vpnInterface != null && appliedSpec == targetSpec
+                            !stopped && vpnInterface != null && appliedSpec == targetSpec
                         }
-                    if (alreadyApplied) {
+                    if (specAlreadyApplied) {
                         return@withLock
                     }
                     runCatching { establish(targetSpec) }
@@ -210,6 +234,18 @@ class EasyTierVpnService : VpnService() {
                         }
                 }
             }
+        val cancelNewApply =
+            synchronized(fdLock) {
+                if (stopped) {
+                    true
+                } else {
+                    applyJob = newApplyJob
+                    false
+                }
+            }
+        if (cancelNewApply) {
+            newApplyJob.cancel()
+        }
         return START_STICKY
     }
 
@@ -383,21 +419,34 @@ class EasyTierVpnService : VpnService() {
     }
 
     internal fun stopVpn() {
-        val old =
-            synchronized(fdLock) {
-                stopped = true
-                appliedSpec = null
-                vpnInterface.also { vpnInterface = null }
-            }
+        val old: ParcelFileDescriptor?
+        val pendingApply: Job?
+        val pendingRecovery: Job?
+        synchronized(fdLock) {
+            stopped = true
+            appliedSpec = null
+            old = vpnInterface.also { vpnInterface = null }
+            pendingApply = applyJob.also { applyJob = null }
+            pendingRecovery = recoveryJob.also { recoveryJob = null }
+        }
         synchronized(networkCallbackLock) {
             activePhysicalNetwork = null
             appliedUnderlyingState = AppliedUnderlyingState.Unset
             underlyingStateEpoch++
         }
         unregisterDefaultNetworkCallback()
-        applyJob?.cancel()
-        applyJob = null
+        pendingApply?.cancel()
+        pendingRecovery?.cancel()
         runCatching { old?.close() }
+    }
+
+    internal fun stopForegroundAndSelf() {
+        val shouldStop = synchronized(fdLock) { stopped }
+        if (!shouldStop) return
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            .onFailure { Log.w(TAG, "移除 VPN 前台通知失败: ${it.message}") }
+        runCatching { stopSelf() }
+            .onFailure { Log.w(TAG, "自停 VPN 服务失败: ${it.message}") }
     }
 
     private fun connectivityManager(): ConnectivityManager? = runCatching { getSystemService(ConnectivityManager::class.java) }.getOrNull()
@@ -631,6 +680,9 @@ class EasyTierVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         startGate.clearPendingStart()
         stopped = true
         scope.cancel()
@@ -702,6 +754,7 @@ class EasyTierVpnService : VpnService() {
         const val EXTRA_MTU = "mtu"
         const val EXTRA_SPLIT_TUNNEL_MODE = "split_tunnel_mode"
         const val EXTRA_SPLIT_TUNNEL_APPS = "split_tunnel_apps"
+        const val EXTRA_INSTANCE_GENERATION = "instance_generation"
 
         /** 核心 Magic DNS 的固定 fake IP（MAGIC_DNS_FAKE_IP），查询由 TUN 数据面拦截应答 */
         private const val MAGIC_DNS_FAKE_IP = "100.100.100.101"
@@ -711,6 +764,9 @@ class EasyTierVpnService : VpnService() {
         private const val RECOVER_ALARM_REQUEST_CODE = 1001
 
         private val startGate = ForegroundStartGate()
+
+        @Volatile
+        private var activeInstance: EasyTierVpnService? = null
 
         /** 按 [TunSpec] 启动或平滑热更新系统 TUN。 */
         internal fun start(
@@ -727,6 +783,7 @@ class EasyTierVpnService : VpnService() {
                 mtu = spec.mtu,
                 splitTunnelMode = spec.splitTunnelMode,
                 splitTunnelApps = spec.splitTunnelApps,
+                instanceGeneration = spec.instanceGeneration,
             )
         }
 
@@ -741,6 +798,7 @@ class EasyTierVpnService : VpnService() {
             mtu: Int = TunRoutePlanner.DEFAULT_MTU,
             splitTunnelMode: SplitTunnelMode = SplitTunnelMode.Off,
             splitTunnelApps: List<String> = emptyList(),
+            instanceGeneration: Long = 0L,
         ) {
             val intent =
                 Intent(context, EasyTierVpnService::class.java)
@@ -750,6 +808,7 @@ class EasyTierVpnService : VpnService() {
                     .putExtra(EXTRA_DNS_ZONE, dnsZone)
                     .putExtra(EXTRA_MTU, mtu)
                     .putExtra(EXTRA_SPLIT_TUNNEL_MODE, splitTunnelMode.wireValue)
+                    .putExtra(EXTRA_INSTANCE_GENERATION, instanceGeneration)
                     .putStringArrayListExtra(EXTRA_SPLIT_TUNNEL_APPS, ArrayList(splitTunnelApps))
                     .putStringArrayListExtra(EXTRA_PROXY_CIDRS, ArrayList(proxyCidrs))
             startGate.startForegroundService(context, intent) {
@@ -759,8 +818,15 @@ class EasyTierVpnService : VpnService() {
 
         /** 仅关闭 TUN 与前台服务，核心实例不受影响（服务/网络解耦）。 */
         fun stopTun(context: Context) {
-            startGate.stopOrDefer(context, Intent(context, EasyTierVpnService::class.java)) {
-                Log.w(TAG, "停止 VPN 服务失败: ${it.message}")
+            val active = activeInstance
+            // system_server 对运行中的 VpnService 持有 BIND_AUTO_CREATE 绑定，仅调用 stopService()
+            // 不会触发 onDestroy()，旧 tun0 会残留；必须直接关闭 vpnInterface 释放系统绑定。
+            active?.stopVpn()
+            startGate.stopOrDefer(
+                onFailure = { Log.w(TAG, "停止 VPN 服务失败: ${it.message}") },
+            ) {
+                active?.stopForegroundAndSelf()
+                context.stopService(Intent(context, EasyTierVpnService::class.java))
             }
         }
 

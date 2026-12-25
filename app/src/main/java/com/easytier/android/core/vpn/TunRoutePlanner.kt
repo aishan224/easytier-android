@@ -23,6 +23,7 @@ internal data class TunSpec(
     val mtu: Int,
     val splitTunnelMode: SplitTunnelMode = SplitTunnelMode.Off,
     val splitTunnelApps: List<String> = emptyList(),
+    val instanceGeneration: Long = 0L,
 )
 
 /**
@@ -40,6 +41,7 @@ internal object TunRoutePlanner {
         splitTunnelMode: SplitTunnelMode = SplitTunnelMode.Off,
         splitTunnelApps: Collection<String> = emptyList(),
         selfPackageName: String? = null,
+        instanceGeneration: Long = 0L,
     ): TunSpec? {
         if (config.noTun == true) return null
         val ipv4Cidr = info.myNodeInfo?.virtualIpv4?.toCidrString() ?: return null
@@ -101,6 +103,7 @@ internal object TunRoutePlanner {
             mtu = mtu,
             splitTunnelMode = effectiveSplitMode,
             splitTunnelApps = effectiveSplitApps,
+            instanceGeneration = instanceGeneration,
         )
     }
 
