@@ -1,10 +1,10 @@
 {
-  "repo": "xihale/easytier-android",
-  "tag": "jni-20261218-164e2db",
+  "repo": "aishan224/easytier-android",
+  "tag": "jni-20261225-164e2db",
   "assets": {
     "arm64-v8a": {
       "name": "libeasytier_android_jni-arm64-v8a.so",
-      "sha256": "df2f314901a1e2343a912c9693460c3bfc0bb545d5a4bb8d8d312971b450cc11"
+      "sha256": "30792a36b7609d7834056219e7c6bc822be8f590a0171ffdf05fadc3d1b24f4f"
     }
   }
 }
