@@ -1,0 +1,601 @@
+name: Core Update
+
+# 云端一键更新 EasyTier 核心（不改 UI）：
+# 1. 拉取新版 EasyTier/EasyTier 上游源码（支持最新正式版 / 上游主干 / 当前锁定 / 自定义 ref）
+# 2. 严格校验并应用 patches/*.patch（遇到任何补丁冲突立即失败并在 Summary 输出诊断表，人工修补丁）
+# 3. 编译 arm64-v8a libeasytier_android_jni.so 并生成 SHA-256 与 SLSA Provenance
+# 4. 装配新 .so 跑 Android 单测、Lint 并产出 Debug APK（可选使用 release 签名构建正式 Release APK）
+# 5. 发布 jni-* Release（make_latest: false）并按 update_mode 自动更新 patches/UPSTREAM_REF 与 jni-lock.json
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_source:
+        description: '上游 EasyTier 来源'
+        type: choice
+        required: true
+        default: 'latest-release'
+        options:
+          - latest-release
+          - upstream-main
+          - pinned
+          - custom
+      upstream_ref:
+        description: '仅当 upstream_source=custom 时必填：上游 EasyTier tag、分支或 commit SHA'
+        type: string
+        required: false
+        default: ''
+      version:
+        description: '可选自定义 JNI 版本标注（留空自动生成，如 2.4.5-20261225-abc1234）'
+        type: string
+        required: false
+        default: ''
+      update_mode:
+        description: '构建验证通过后如何写回 patches/UPSTREAM_REF 与 jni-lock.json'
+        type: choice
+        required: true
+        default: 'push'
+        options:
+          - push
+          - pr
+          - none
+      build_release_apk:
+        description: '同时使用 release 环境签名 Secrets 构建可覆盖安装的正式签名 APK'
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: core-update-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-and-build-jni:
+    name: Resolve, patch & build JNI (.so)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_NDK_VERSION: '4.1.2'
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+      short_sha: ${{ steps.resolve.outputs.short_sha }}
+      version_label: ${{ steps.resolve.outputs.version_label }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      upstream_tag: ${{ steps.resolve.outputs.upstream_tag }}
+      source_desc: ${{ steps.resolve.outputs.source_desc }}
+      arm64_sha256: ${{ steps.lockfile.outputs.arm64_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve EasyTier upstream commit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REPO: EasyTier/EasyTier
+          UPSTREAM_SOURCE: ${{ inputs.upstream_source }}
+          CUSTOM_UPSTREAM_REF: ${{ inputs.upstream_ref }}
+          VERSION_OVERRIDE: ${{ inputs.version }}
+        run: bash .github/scripts/resolve-upstream-ref.sh
+
+      - name: Checkout EasyTier upstream
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: EasyTier/EasyTier
+          path: easytier-upstream
+          ref: ${{ steps.resolve.outputs.ref }}
+
+      - name: Validate and apply repo patches (fail-fast on conflict)
+        run: bash .github/scripts/verify-patches.sh easytier-upstream "$GITHUB_WORKSPACE/patches"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: '1.95'
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: easytier-upstream
+          cache-bin: false
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Cache cargo-ndk
+        id: cache-cargo-ndk
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-ndk*
+          key: cargo-ndk-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_NDK_VERSION }}
+
+      - name: Install cargo-ndk
+        if: steps.cache-cargo-ndk.outputs.cache-hit != 'true'
+        run: cargo install cargo-ndk --version "=${CARGO_NDK_VERSION}" --locked
+
+      - name: Build libeasytier_android_jni.so (arm64-v8a)
+        env:
+          ANDROID_NDK_ROOT: /usr/local/lib/android/sdk/ndk-bundle
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          set -euo pipefail
+          if [ ! -d "$ANDROID_NDK_ROOT" ]; then
+            ANDROID_NDK_ROOT="$(ls -d "$ANDROID_HOME"/ndk/* | sort | tail -1)"
+          fi
+          echo "使用 NDK: $ANDROID_NDK_ROOT"
+          cd easytier-upstream/easytier-contrib/easytier-ffi
+          cargo ndk -t arm64-v8a build --release
+          cd ../easytier-android-jni
+          cargo ndk -t arm64-v8a build --release
+          mkdir -p "$RUNNER_TEMP/jni"
+          cp "$GITHUB_WORKSPACE/easytier-upstream/target/aarch64-linux-android/release/libeasytier_android_jni.so" \
+            "$RUNNER_TEMP/jni/libeasytier_android_jni-arm64-v8a.so"
+          (
+            cd "$RUNNER_TEMP/jni"
+            sha256sum libeasytier_android_jni-arm64-v8a.so > libeasytier_android_jni-arm64-v8a.so.sha256
+          )
+
+      - name: Attest JNI library provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/jni/libeasytier_android_jni-arm64-v8a.so
+
+      - name: Generate jni-lock.json and release notes
+        id: lockfile
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+          UPSTREAM_SHA: ${{ steps.resolve.outputs.ref }}
+          UPSTREAM_SHORT: ${{ steps.resolve.outputs.short_sha }}
+          VERSION_LABEL: ${{ steps.resolve.outputs.version_label }}
+          SOURCE_DESC: ${{ steps.resolve.outputs.source_desc }}
+        run: |
+          set -euo pipefail
+          ARM64_SHA256="$(awk '{print $1}' "$RUNNER_TEMP/jni/libeasytier_android_jni-arm64-v8a.so.sha256")"
+          printf 'arm64_sha256=%s\n' "$ARM64_SHA256" >> "$GITHUB_OUTPUT"
+
+          jq -n \
+            --arg repo "$GITHUB_REPOSITORY" \
+            --arg tag "$TAG" \
+            --arg sha256 "$ARM64_SHA256" \
+            '{
+              repo: $repo,
+              tag: $tag,
+              assets: {
+                "arm64-v8a": {
+                  name: "libeasytier_android_jni-arm64-v8a.so",
+                  sha256: $sha256
+                }
+              }
+            }' > "$RUNNER_TEMP/jni/jni-lock.json"
+
+          {
+            echo "EasyTier 核心 JNI 预编译产物（arm64-v8a）。"
+            echo "来源：${SOURCE_DESC}"
+            echo "版本标注：${VERSION_LABEL}"
+            echo "上游 commit：${UPSTREAM_SHA}"
+            echo "本仓库 patches/*.patch 已在构建时应用（LGPL 修改源码见对应文件）"
+            echo ""
+            echo "### \`.github/actions/fetch-jni/jni-lock.json\`"
+            echo ""
+            echo '```json'
+            cat "$RUNNER_TEMP/jni/jni-lock.json"
+            echo '```'
+            echo ""
+            echo "### 产物校验"
+            echo ""
+            echo '```bash'
+            echo "gh attestation verify libeasytier_android_jni-arm64-v8a.so --repo ${GITHUB_REPOSITORY}"
+            echo '```'
+          } > "$RUNNER_TEMP/jni/release-notes.md"
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### Built EasyTier JNI library"
+              echo ""
+              echo "- **Source**: ${SOURCE_DESC}"
+              echo "- **Upstream commit**: \`${UPSTREAM_SHA}\`"
+              echo "- **JNI tag**: \`${TAG}\`"
+              echo "- **arm64-v8a SHA-256**: \`${ARM64_SHA256}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload JNI artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: core-update-jni-artifacts
+          path: |
+            ${{ runner.temp }}/jni/libeasytier_android_jni-arm64-v8a.so
+            ${{ runner.temp }}/jni/libeasytier_android_jni-arm64-v8a.so.sha256
+            ${{ runner.temp }}/jni/jni-lock.json
+            ${{ runner.temp }}/jni/release-notes.md
+          if-no-files-found: error
+
+  verify-and-build-debug-apk:
+    name: Verify & build Debug APK
+    needs: resolve-and-build-jni
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Download built JNI artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: core-update-jni-artifacts
+          path: ${{ runner.temp }}/jni
+
+      - name: Verify and stage libeasytier_android_jni.so
+        env:
+          EXPECTED_SHA256: ${{ needs.resolve-and-build-jni.outputs.arm64_sha256 }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/jni"
+          sha256sum -c libeasytier_android_jni-arm64-v8a.so.sha256
+          ACTUAL_SHA256="$(awk '{print $1}' libeasytier_android_jni-arm64-v8a.so.sha256)"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::JNI SHA-256 mismatch between build output and artifact"
+            exit 1
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
+          cp libeasytier_android_jni-arm64-v8a.so \
+            "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libeasytier_android_jni.so"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Unit tests
+        run: ./gradlew :app:testDebugUnitTest
+
+      - name: Android Lint
+        run: ./gradlew :app:lintDebug
+
+      - name: Build Debug APK with new core
+        run: ./gradlew :app:assembleDebug
+
+      - name: Package Debug APK artifact
+        env:
+          VERSION_LABEL: ${{ needs.resolve-and-build-jni.outputs.version_label }}
+          UPSTREAM_SHA: ${{ needs.resolve-and-build-jni.outputs.ref }}
+          JNI_TAG: ${{ needs.resolve-and-build-jni.outputs.tag }}
+        run: |
+          set -euo pipefail
+          APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
+          if ! unzip -l "$APK_SRC" | grep -q 'lib/arm64-v8a/libeasytier_android_jni.so'; then
+            echo "::error::Built Debug APK is missing lib/arm64-v8a/libeasytier_android_jni.so"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/debug-apk"
+          APK_NAME="EasyTierAndroid-core-${VERSION_LABEL}-arm64-v8a-debug.apk"
+          cp "$APK_SRC" "$RUNNER_TEMP/debug-apk/${APK_NAME}"
+          (
+            cd "$RUNNER_TEMP/debug-apk"
+            sha256sum "${APK_NAME}" > "${APK_NAME}.sha256"
+            cat "${APK_NAME}.sha256"
+          )
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### ✅ Debug APK ready"
+              echo ""
+              echo "- **Artifact**: \`easytier-android-core-debug-apk\` (\`${APK_NAME}\`)"
+              echo "- **Upstream commit**: \`${UPSTREAM_SHA}\`"
+              echo "- **JNI tag**: \`${JNI_TAG}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: easytier-android-core-debug-apk
+          path: |
+            ${{ runner.temp }}/debug-apk/*.apk
+            ${{ runner.temp }}/debug-apk/*.apk.sha256
+          if-no-files-found: error
+
+  publish-jni-release:
+    name: Publish jni-* Release
+    needs: [resolve-and-build-jni, verify-and-build-debug-apk]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built JNI artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: core-update-jni-artifacts
+          path: ${{ runner.temp }}/jni
+
+      - name: Verify SHA-256 checksum
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/jni"
+          sha256sum -c libeasytier_android_jni-arm64-v8a.so.sha256
+
+      - name: Publish jni-* Release
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          tag_name: ${{ needs.resolve-and-build-jni.outputs.tag }}
+          name: JNI ${{ needs.resolve-and-build-jni.outputs.tag }}
+          body_path: ${{ runner.temp }}/jni/release-notes.md
+          make_latest: 'false'
+          files: |
+            ${{ runner.temp }}/jni/libeasytier_android_jni-arm64-v8a.so
+            ${{ runner.temp }}/jni/libeasytier_android_jni-arm64-v8a.so.sha256
+
+  update-repo-lock:
+    name: Update UPSTREAM_REF & jni-lock.json
+    needs: [resolve-and-build-jni, publish-jni-release]
+    if: inputs.update_mode != 'none'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Download built JNI artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: core-update-jni-artifacts
+          path: ${{ runner.temp }}/jni
+
+      - name: Commit and push updated core lock files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPDATE_MODE: ${{ inputs.update_mode }}
+          TARGET_BRANCH: ${{ github.ref_name }}
+          UPSTREAM_SHA: ${{ needs.resolve-and-build-jni.outputs.ref }}
+          SHORT_SHA: ${{ needs.resolve-and-build-jni.outputs.short_sha }}
+          VERSION_LABEL: ${{ needs.resolve-and-build-jni.outputs.version_label }}
+          JNI_TAG: ${{ needs.resolve-and-build-jni.outputs.tag }}
+          SOURCE_DESC: ${{ needs.resolve-and-build-jni.outputs.source_desc }}
+          EXPECTED_SHA256: ${{ needs.resolve-and-build-jni.outputs.arm64_sha256 }}
+        run: |
+          set -euo pipefail
+          LOCK_SRC="$RUNNER_TEMP/jni/jni-lock.json"
+          LOCK_DST=".github/actions/fetch-jni/jni-lock.json"
+
+          LOCK_SHA256="$(jq -r '.assets["arm64-v8a"].sha256 // empty' "$LOCK_SRC")"
+          LOCK_TAG="$(jq -r '.tag // empty' "$LOCK_SRC")"
+          if [ "$LOCK_SHA256" != "$EXPECTED_SHA256" ] || [ "$LOCK_TAG" != "$JNI_TAG" ]; then
+            echo "::error::Generated jni-lock.json does not match built JNI outputs"
+            exit 1
+          fi
+
+          printf '%s\n' "$UPSTREAM_SHA" > patches/UPSTREAM_REF
+          cp "$LOCK_SRC" "$LOCK_DST"
+
+          if git diff --quiet -- patches/UPSTREAM_REF "$LOCK_DST"; then
+            echo "UPSTREAM_REF and jni-lock.json are already up to date."
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "### ℹ️ No repository lock changes needed" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          SAFE_LABEL="$(printf '%s' "$VERSION_LABEL" | tr '[:upper:]' '[:lower:]' | sed 's/\.$//')"
+          SUBJECT="update easytier core to ${SAFE_LABEL}"
+          if [ "${#SUBJECT}" -gt 70 ]; then
+            SUBJECT="update easytier core to ${SHORT_SHA}"
+          fi
+
+          COMMIT_MSG_FILE="$RUNNER_TEMP/commit-msg.txt"
+          SHORT_SOURCE_DESC="${SOURCE_DESC:0:80}"
+          {
+            printf 'chore(core): %s\n\n' "$SUBJECT"
+            printf 'Source: %s\n' "$SHORT_SOURCE_DESC"
+            printf 'Upstream commit: %s\n' "$UPSTREAM_SHA"
+            printf 'JNI release: %s\n' "$JNI_TAG"
+          } > "$COMMIT_MSG_FILE"
+
+          sh .githooks/commit-msg "$COMMIT_MSG_FILE"
+
+          git add patches/UPSTREAM_REF "$LOCK_DST"
+          git commit -F "$COMMIT_MSG_FILE"
+          COMMIT_SHA="$(git rev-parse --short HEAD)"
+
+          if [ "$UPDATE_MODE" = "push" ]; then
+            git push origin "HEAD:${TARGET_BRANCH}"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "### ✅ Updated repository lock files"
+                echo ""
+                echo "- **Branch**: \`${TARGET_BRANCH}\`"
+                echo "- **Commit**: \`${COMMIT_SHA}\`"
+                echo "- **Files**: \`patches/UPSTREAM_REF\`, \`${LOCK_DST}\`"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          elif [ "$UPDATE_MODE" = "pr" ]; then
+            PR_BRANCH="chore/core-update-${SAFE_LABEL}"
+            git fetch origin "refs/heads/${PR_BRANCH}:refs/remotes/origin/${PR_BRANCH}" 2>/dev/null || true
+            git push --force-with-lease origin "HEAD:refs/heads/${PR_BRANCH}"
+            PR_BODY_FILE="$RUNNER_TEMP/pr-body.md"
+            {
+              echo "Updates EasyTier core without modifying Android UI."
+              echo ""
+              echo "- **Source**: ${SOURCE_DESC}"
+              echo "- **Upstream commit**: \`${UPSTREAM_SHA}\`"
+              echo "- **JNI Release**: \`${JNI_TAG}\`"
+              echo "- **arm64-v8a SHA-256**: \`${EXPECTED_SHA256}\`"
+            } > "$PR_BODY_FILE"
+
+            EXISTING_PR_URL="$(gh pr list --base "$TARGET_BRANCH" --head "$PR_BRANCH" --state open --json url --jq '.[0].url // empty' 2>/dev/null || true)"
+            if [ -n "$EXISTING_PR_URL" ]; then
+              echo "Updated existing PR: $EXISTING_PR_URL"
+              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+                {
+                  echo "### ✅ Updated existing core update Pull Request"
+                  echo ""
+                  echo "- **PR**: ${EXISTING_PR_URL}"
+                  echo "- **Branch**: \`${PR_BRANCH}\` → \`${TARGET_BRANCH}\`"
+                } >> "$GITHUB_STEP_SUMMARY"
+              fi
+            elif PR_URL="$(gh pr create \
+              --base "$TARGET_BRANCH" \
+              --head "$PR_BRANCH" \
+              --title "chore(core): ${SUBJECT}" \
+              --body-file "$PR_BODY_FILE" 2>&1)"; then
+              echo "Created PR: $PR_URL"
+              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+                {
+                  echo "### ✅ Opened core update Pull Request"
+                  echo ""
+                  echo "- **PR**: ${PR_URL}"
+                  echo "- **Branch**: \`${PR_BRANCH}\` → \`${TARGET_BRANCH}\`"
+                } >> "$GITHUB_STEP_SUMMARY"
+              fi
+            else
+              echo "::warning::Could not auto-create PR (enable 'Allow GitHub Actions to create and approve pull requests' in repository settings): $PR_URL"
+              COMPARE_URL="https://github.com/${GITHUB_REPOSITORY}/compare/${TARGET_BRANCH}...${PR_BRANCH}?expand=1"
+              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+                {
+                  echo "### ⚠️ Branch pushed, please open PR manually"
+                  echo ""
+                  echo "GitHub Actions does not currently have permission to open PRs in this repository."
+                  echo "- **One-click PR link**: ${COMPARE_URL}"
+                  echo "- Or enable **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**."
+                } >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+          else
+            echo "::error::Unexpected UPDATE_MODE '$UPDATE_MODE'"
+            exit 1
+          fi
+
+  build-signed-release-apk:
+    name: Build signed Release APK (optional)
+    needs: [resolve-and-build-jni, verify-and-build-debug-apk]
+    if: inputs.build_release_apk == true
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check and decode signing keystore
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in SIGNING_KEYSTORE_BASE64 SIGNING_KEYSTORE_PASSWORD \
+                      SIGNING_KEY_ALIAS SIGNING_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then missing+=("$name"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::缺少 release 环境签名 Secrets：${missing[*]}。请在仓库 Settings → Environments → release 中按 README 配置这 4 项（或取消勾选 build_release_apk 先使用 Debug APK）。"
+            exit 1
+          fi
+          echo "$SIGNING_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+
+      - name: Download built JNI artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: core-update-jni-artifacts
+          path: ${{ runner.temp }}/jni
+
+      - name: Verify and stage libeasytier_android_jni.so
+        env:
+          EXPECTED_SHA256: ${{ needs.resolve-and-build-jni.outputs.arm64_sha256 }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/jni"
+          sha256sum -c libeasytier_android_jni-arm64-v8a.so.sha256
+          ACTUAL_SHA256="$(awk '{print $1}' libeasytier_android_jni-arm64-v8a.so.sha256)"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::JNI SHA-256 mismatch between build output and artifact"
+            exit 1
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
+          cp libeasytier_android_jni-arm64-v8a.so \
+            "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libeasytier_android_jni.so"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Build signed Release APK
+        env:
+          SIGNING_KEYSTORE_FILE: ${{ runner.temp }}/release.keystore
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease
+
+      - name: Package signed Release APK artifact
+        env:
+          VERSION_LABEL: ${{ needs.resolve-and-build-jni.outputs.version_label }}
+          UPSTREAM_SHA: ${{ needs.resolve-and-build-jni.outputs.ref }}
+          JNI_TAG: ${{ needs.resolve-and-build-jni.outputs.tag }}
+        run: |
+          set -euo pipefail
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          if ! unzip -l "$APK_SRC" | grep -q 'lib/arm64-v8a/libeasytier_android_jni.so'; then
+            echo "::error::Built Release APK is missing lib/arm64-v8a/libeasytier_android_jni.so"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/release-apk"
+          APK_NAME="EasyTierAndroid-core-${VERSION_LABEL}-arm64-v8a.apk"
+          cp "$APK_SRC" "$RUNNER_TEMP/release-apk/${APK_NAME}"
+          (
+            cd "$RUNNER_TEMP/release-apk"
+            sha256sum "${APK_NAME}" > "${APK_NAME}.sha256"
+            cat "${APK_NAME}.sha256"
+          )
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### ✅ Signed Release APK ready"
+              echo ""
+              echo "- **Artifact**: \`easytier-android-core-release-apk\` (\`${APK_NAME}\`)"
+              echo "- **Upstream commit**: \`${UPSTREAM_SHA}\`"
+              echo "- **JNI tag**: \`${JNI_TAG}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Attest signed Release APK provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release-apk/EasyTierAndroid-core-*-arm64-v8a.apk
+
+      - name: Upload signed Release APK artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: easytier-android-core-release-apk
+          path: |
+            ${{ runner.temp }}/release-apk/*.apk
+            ${{ runner.temp }}/release-apk/*.apk.sha256
+          if-no-files-found: error

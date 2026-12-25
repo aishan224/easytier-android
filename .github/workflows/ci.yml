@@ -28,6 +28,12 @@ jobs:
       - name: Test commit message check script
         run: bash .github/scripts/test_check_commit_messages.sh
 
+      - name: Test verify-patches script
+        run: bash .github/scripts/test_verify_patches.sh
+
+      - name: Test resolve-upstream-ref script
+        run: bash .github/scripts/test_resolve_upstream_ref.sh
+
       - name: Set up JDK 17
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:

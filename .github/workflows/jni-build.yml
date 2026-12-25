@@ -230,6 +230,7 @@ jobs:
           tag_name: ${{ needs.build.outputs.tag }}
           name: JNI ${{ needs.build.outputs.tag }}
           body_path: ${{ runner.temp }}/jni/release-notes.md
+          make_latest: 'false'
           files: |
             ${{ runner.temp }}/jni/libeasytier_android_jni-arm64-v8a.so
             ${{ runner.temp }}/jni/libeasytier_android_jni-arm64-v8a.so.sha256
