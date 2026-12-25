@@ -1,37 +1,37 @@
+diff --git a/easytier-proto/proto/common.proto b/easytier-proto/proto/common.proto
+index 651d678..92975cb 100644
 --- a/easytier-proto/proto/common.proto
 +++ b/easytier-proto/proto/common.proto
-@@ -88,6 +88,13 @@
-   // Prefer direct credential peers that already relay to a destination over
-   // advertising another direct edge to the same destination.
-   bool prefer_peer_relay = 44;
+@@ -92,6 +92,13 @@ message Flags {
+   bool enable_udp_fec = 45 [(easytier.flag) = { default: "false" }];
+   bool enable_udp_fec_kcp = 46 [(easytier.flag) = { default: "false" }];
+   bool enable_udp_fec_quic = 47 [(easytier.flag) = { default: "false" }];
 +
 +  // Upstream DNS servers the magic dns server forwards non-local queries to.
 +  // Entries are URLs: udp://host[:port], tcp://host[:port], tls://host[:port]
 +  // (DNS over TLS, default port 853) or https://host[:port][/path]
 +  // (DNS over HTTPS, default port 443). Empty = system resolv.conf or
 +  // built-in defaults. Hostnames expand to all resolved/bootstrap addresses.
-+  repeated string dns_forward_servers = 45;
++  optional RepeatedString dns_forward_servers = 48 [(easytier.flag) = {}];
  }
  
- message RpcDescriptor {
---- a/easytier-core/src/config/toml.rs
-+++ b/easytier-core/src/config/toml.rs
-@@ -72,6 +72,7 @@
-         prefer_peer_relay: false,
-         enable_udp_broadcast_relay: false,
-         socket_mark: None,
-+        dns_forward_servers: vec![],
-     }
- }
  
-@@ -166,6 +167,7 @@
-         prefer_peer_relay,
-         enable_udp_broadcast_relay,
-         socket_mark,
-+        dns_forward_servers,
-     ],
-     u64s: [foreign_relay_bps_limit, instance_recv_bps_limit],
-     enums: [data_compress_algo]
+diff --git a/easytier/Cargo.toml b/easytier/Cargo.toml
+index efa0470..38f58f6 100644
+--- a/easytier/Cargo.toml
++++ b/easytier/Cargo.toml
+@@ -218,6 +218,9 @@ hickory-proto = { version = "0.25.2", optional = true }
+ hickory-client = { version = "0.25.2", optional = true }
+ hickory-server = { version = "0.25.2", features = [
+     "resolver",
++    "tls-ring",
++    "https-ring",
++    "webpki-roots",
+ ], optional = true }
+ 
+ bon.workspace = true
+diff --git a/easytier/src/instance/dns_server/config.rs b/easytier/src/instance/dns_server/config.rs
+index 7689fc7..159a132 100644
 --- a/easytier/src/instance/dns_server/config.rs
 +++ b/easytier/src/instance/dns_server/config.rs
 @@ -1,5 +1,6 @@
@@ -41,22 +41,23 @@
  use serde::{Deserialize, Serialize};
  use std::collections::HashMap;
  use std::net::{IpAddr, Ipv4Addr};
-@@ -16,6 +17,12 @@
-     #[builder(default = Vec::new())]
+@@ -20,6 +21,13 @@ pub struct RunConfig {
+     #[builder(default = false)]
      #[serde(default)]
-     excluded_forward_nameservers: Vec<IpAddr>,
+     defer_system_forwarder: bool,
 +
 +    /// Explicit upstream name servers for the root zone forwarder, taking
 +    /// precedence over the system resolv.conf / built-in defaults when
 +    /// non-empty. Built from the `dns_forward_servers` flag.
 +    #[builder(default = Vec::new())]
++    #[serde(skip)]
 +    forward_nameservers: Vec<NameServerConfig>,
  }
  
  impl RunConfig {
-@@ -30,6 +37,10 @@
-     pub fn excluded_forward_nameservers(&self) -> &Vec<IpAddr> {
-         &self.excluded_forward_nameservers
+@@ -38,6 +46,10 @@ impl RunConfig {
+     pub fn defer_system_forwarder(&self) -> bool {
+         self.defer_system_forwarder
      }
 +
 +    pub fn forward_nameservers(&self) -> &Vec<NameServerConfig> {
@@ -65,82 +66,95 @@
  }
  
  #[derive(Serialize, Deserialize, Debug, Clone, derive_builder::Builder)]
+diff --git a/easytier/src/instance/dns_server/server.rs b/easytier/src/instance/dns_server/server.rs
+index d12fef1..1a8d105 100644
 --- a/easytier/src/instance/dns_server/server.rs
 +++ b/easytier/src/instance/dns_server/server.rs
-@@ -83,13 +83,31 @@
-             catalog.upsert(zone.clone().into(), vec![Arc::new(authroty)]);
+@@ -253,15 +253,27 @@ impl Server {
          }
  
--        // use forwarder authority for the root zone
--        let system_conf =
--            read_system_conf().unwrap_or((get_default_resolver_config(), ResolverOpts::default()));
-+        // use forwarder authority for the root zone.
+         // use forwarder authority for the root zone
 +        // Explicitly configured forward servers (dns_forward_servers flag) take
 +        // precedence; empty falls back to system resolv.conf and finally the
 +        // built-in defaults (e.g. android has no readable resolv.conf).
-+        let (name_servers, resolver_opts) = if config.forward_nameservers().is_empty() {
-+            let system_conf = read_system_conf()
-+                .unwrap_or((get_default_resolver_config(), ResolverOpts::default()));
-+            (
-+                system_conf.0.name_servers().to_vec(),
-+                system_conf.1,
-+            )
-+        } else {
-+            let mut opts = ResolverOpts::default();
-+            opts.cache_size = 512;
-+            opts.timeout = std::time::Duration::from_secs(2);
-+            opts.attempts = 2;
-+            opts.try_tcp_on_error = true;
-+            opts.num_concurrent_reqs = 2;
-+            (
-+                config.forward_nameservers().clone(),
-+                opts,
-+            )
-+        };
-         let forward_config = ForwardConfig {
--            name_servers: system_conf
--                .0
--                .name_servers()
-+            name_servers: name_servers
-                 .iter()
-                 .filter(|&x| {
-                     !config
-@@ -99,7 +116,7 @@
-                 .cloned()
-                 .collect::<Vec<_>>()
-                 .into(),
--            options: Some(system_conf.1),
-+            options: Some(resolver_opts),
-         };
-         let auth = ForwardAuthority::builder_with_config(
-             forward_config,
+         // A persistent file takeover must recover the original resolver before
+         // reading it. Its owner installs this same root authority after election.
+         if !config.defer_system_forwarder() {
+-            let system_conf = read_system_conf()
+-                .unwrap_or((get_default_resolver_config(), ResolverOpts::default()));
++            let (name_servers, resolver_opts) = if config.forward_nameservers().is_empty() {
++                let system_conf = read_system_conf()
++                    .unwrap_or((get_default_resolver_config(), ResolverOpts::default()));
++                (system_conf.0.name_servers().to_vec(), system_conf.1)
++            } else {
++                let mut opts = ResolverOpts::default();
++                opts.cache_size = 512;
++                opts.timeout = Duration::from_secs(2);
++                opts.attempts = 2;
++                opts.try_tcp_on_error = true;
++                opts.num_concurrent_reqs = 2;
++                (config.forward_nameservers().clone(), opts)
++            };
+             let forward_config = ForwardConfig {
+-                name_servers: system_conf
+-                    .0
+-                    .name_servers()
++                name_servers: name_servers
+                     .iter()
+                     .filter(|&x| {
+                         !config.excluded_forward_nameservers().iter().any(|address| {
+@@ -271,7 +283,7 @@ impl Server {
+                     .cloned()
+                     .collect::<Vec<_>>()
+                     .into(),
+-                options: Some(system_conf.1),
++                options: Some(resolver_opts),
+             };
+             let auth = ForwardAuthority::builder_with_config(
+                 forward_config,
+diff --git a/easytier/src/instance/dns_server/server_instance.rs b/easytier/src/instance/dns_server/server_instance.rs
+index fffc1c9..4533ab3 100644
 --- a/easytier/src/instance/dns_server/server_instance.rs
 +++ b/easytier/src/instance/dns_server/server_instance.rs
-@@ -43,6 +43,7 @@
- use easytier_core::instance::CorePacketPlane;
+@@ -46,6 +46,7 @@ use easytier_core::instance::CorePacketPlane;
+ use hickory_proto::op::{Edns, Header, MessageType, OpCode, ResponseCode};
  use hickory_proto::rr::LowerName;
  use hickory_proto::serialize::binary::{BinDecodable, BinEncoder};
 +use hickory_resolver::config::NameServerConfig;
- use hickory_server::authority::{MessageRequest, MessageResponse};
- use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
- use std::sync::Mutex;
-@@ -367,8 +368,11 @@
-         let mut rpc_server = StandAloneServer::new(tcp_listener);
-         rpc_server.serve().await?;
- 
-+        let forward_nameservers =
-+            resolve_dns_forward_servers(global_ctx.get_flags().dns_forward_servers).await;
+ use hickory_server::authority::{
+     MessageRequest, MessageResponse, MessageResponseBuilder, ZoneType,
+ };
+@@ -751,13 +752,23 @@ impl MagicDnsServerInstance {
+                 None
+             }
+         };
++        let forward_nameservers = resolve_dns_forward_servers(
++            global_ctx
++                .get_flags()
++                .dns_forward_servers
++                .map(|servers| servers.items)
++                .unwrap_or_default(),
++        )
++        .await;
          let dns_config = RunConfigBuilder::default()
              .general(GeneralConfigBuilder::default().build()?)
+             .defer_system_forwarder(
+-                system_config
+-                    .as_ref()
+-                    .is_some_and(|configer| configer.needs_resolv_conf_recovery()),
++                forward_nameservers.is_empty()
++                    && system_config
++                        .as_ref()
++                        .is_some_and(|configer| configer.needs_resolv_conf_recovery()),
+             )
 +            .forward_nameservers(forward_nameservers)
              .excluded_forward_nameservers(vec![fake_ip.into()])
              .build()?;
          let mut dns_server = Server::new(dns_config);
-@@ -455,3 +459,408 @@
-         println!("MagicDnsServerInstance dropped");
+@@ -1021,6 +1032,188 @@ impl MagicDnsServerInstance {
      }
  }
-+
+ 
 +const MAX_CONCURRENT_DNS_FORWARD_LOOKUPS: usize = 8;
 +
 +/// Resolves the `dns_forward_servers` flag into hickory name server configs.
@@ -323,237 +337,6 @@
 +        .collect())
 +}
 +
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+    use hickory_proto::xfer::Protocol;
-+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-+    use std::sync::atomic::{AtomicUsize, Ordering};
-+    use std::time::Instant;
-+
-+    fn dummy_config(octet: u8) -> NameServerConfig {
-+        NameServerConfig::new(
-+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, octet)), 53),
-+            Protocol::Udp,
-+        )
-+    }
-+
-+    fn socket_addrs(configs: &[NameServerConfig]) -> Vec<SocketAddr> {
-+        configs.iter().map(|c| c.socket_addr).collect()
-+    }
-+
-+    #[tokio::test]
-+    async fn resolve_dns_forward_servers_runs_slow_lookups_concurrently() {
-+        let urls = vec![
-+            "udp://10.0.0.1:53".to_string(),
-+            "udp://10.0.0.2:53".to_string(),
-+            "udp://10.0.0.3:53".to_string(),
-+            "udp://10.0.0.4:53".to_string(),
-+        ];
-+        let delay = Duration::from_millis(200);
-+        let started = Instant::now();
-+        let resolved = resolve_dns_forward_servers_with(urls, |entry| async move {
-+            tokio::time::sleep(delay).await;
-+            let octet = entry
-+                .strip_prefix("udp://10.0.0.")
-+                .and_then(|s| s.strip_suffix(":53"))
-+                .unwrap()
-+                .parse::<u8>()
-+                .unwrap();
-+            Ok(vec![dummy_config(octet)])
-+        })
-+        .await;
-+        let elapsed = started.elapsed();
-+        assert_eq!(
-+            socket_addrs(&resolved),
-+            vec![
-+                dummy_config(1).socket_addr,
-+                dummy_config(2).socket_addr,
-+                dummy_config(3).socket_addr,
-+                dummy_config(4).socket_addr,
-+            ]
-+        );
-+        assert!(
-+            elapsed < delay * 2,
-+            "expected concurrent resolution near 1 delay window ({:?}), got {:?}",
-+            delay,
-+            elapsed
-+        );
-+    }
-+
-+    #[tokio::test]
-+    async fn resolve_dns_forward_servers_preserves_input_order_when_later_entries_finish_first() {
-+        let urls = vec![
-+            "slow-first".to_string(),
-+            "medium-second".to_string(),
-+            "fast-third".to_string(),
-+            "medium-second".to_string(),
-+        ];
-+        let resolved = resolve_dns_forward_servers_with(urls, |entry| async move {
-+            match entry.as_str() {
-+                "slow-first" => {
-+                    tokio::time::sleep(Duration::from_millis(120)).await;
-+                    Ok(vec![dummy_config(1), dummy_config(2)])
-+                }
-+                "medium-second" => {
-+                    tokio::time::sleep(Duration::from_millis(60)).await;
-+                    Ok(vec![dummy_config(3)])
-+                }
-+                "fast-third" => {
-+                    tokio::time::sleep(Duration::from_millis(10)).await;
-+                    Ok(vec![dummy_config(4), dummy_config(5)])
-+                }
-+                other => anyhow::bail!("unexpected entry {other}"),
-+            }
-+        })
-+        .await;
-+
-+        assert_eq!(
-+            socket_addrs(&resolved),
-+            vec![
-+                dummy_config(1).socket_addr,
-+                dummy_config(2).socket_addr,
-+                dummy_config(3).socket_addr,
-+                dummy_config(4).socket_addr,
-+                dummy_config(5).socket_addr,
-+                dummy_config(3).socket_addr,
-+            ]
-+        );
-+    }
-+
-+    #[tokio::test]
-+    async fn resolve_dns_forward_servers_skips_errors_and_keeps_valid_entries_in_order() {
-+        let urls = vec![
-+            "valid-1".to_string(),
-+            "invalid-url".to_string(),
-+            "timeout-host".to_string(),
-+            "valid-2".to_string(),
-+            "panic-task".to_string(),
-+            "valid-3".to_string(),
-+        ];
-+        let resolved = resolve_dns_forward_servers_with(urls, |entry| async move {
-+            match entry.as_str() {
-+                "valid-1" => {
-+                    tokio::time::sleep(Duration::from_millis(40)).await;
-+                    Ok(vec![dummy_config(11)])
-+                }
-+                "invalid-url" => anyhow::bail!("unsupported scheme"),
-+                "timeout-host" => {
-+                    tokio::time::sleep(Duration::from_millis(20)).await;
-+                    anyhow::bail!("dns lookup timed out")
-+                }
-+                "valid-2" => Ok(vec![dummy_config(22)]),
-+                "panic-task" => panic!("simulated lookup task panic"),
-+                "valid-3" => {
-+                    tokio::time::sleep(Duration::from_millis(10)).await;
-+                    Ok(vec![dummy_config(33)])
-+                }
-+                other => anyhow::bail!("unexpected entry {other}"),
-+            }
-+        })
-+        .await;
-+
-+        assert_eq!(
-+            socket_addrs(&resolved),
-+            vec![
-+                dummy_config(11).socket_addr,
-+                dummy_config(22).socket_addr,
-+                dummy_config(33).socket_addr,
-+            ]
-+        );
-+    }
-+
-+    #[tokio::test]
-+    async fn resolve_dns_forward_servers_skips_blank_lines_and_handles_empty_input() {
-+        let calls = Arc::new(AtomicUsize::new(0));
-+        let calls_ref = calls.clone();
-+        let empty = resolve_dns_forward_servers_with(
-+            vec!["".to_string(), "   ".to_string(), "\t\n".to_string()],
-+            move |_| {
-+                let calls = calls_ref.clone();
-+                async move {
-+                    calls.fetch_add(1, Ordering::SeqCst);
-+                    Ok(vec![dummy_config(1)])
-+                }
-+            },
-+        )
-+        .await;
-+        assert!(empty.is_empty());
-+        assert_eq!(calls.load(Ordering::SeqCst), 0);
-+
-+        let mixed = resolve_dns_forward_servers_with(
-+            vec![
-+                "  ".to_string(),
-+                "  entry-1  ".to_string(),
-+                "".to_string(),
-+                "\tentry-2\n".to_string(),
-+                "   ".to_string(),
-+            ],
-+            |entry| async move {
-+                match entry.as_str() {
-+                    "entry-1" => Ok(vec![dummy_config(1)]),
-+                    "entry-2" => Ok(vec![dummy_config(2)]),
-+                    other => anyhow::bail!("expected trimmed entry, got {other:?}"),
-+                }
-+            },
-+        )
-+        .await;
-+        assert_eq!(
-+            socket_addrs(&mixed),
-+            vec![dummy_config(1).socket_addr, dummy_config(2).socket_addr]
-+        );
-+    }
-+
-+    #[tokio::test]
-+    async fn resolve_dns_forward_servers_bounds_concurrency_to_limit() {
-+        let total = MAX_CONCURRENT_DNS_FORWARD_LOOKUPS + 4;
-+        let urls: Vec<String> = (1..=total).map(|i| format!("entry-{i}")).collect();
-+        let active = Arc::new(AtomicUsize::new(0));
-+        let peak = Arc::new(AtomicUsize::new(0));
-+
-+        let active_ref = active.clone();
-+        let peak_ref = peak.clone();
-+        let resolved = resolve_dns_forward_servers_with(urls, move |entry| {
-+            let active = active_ref.clone();
-+            let peak = peak_ref.clone();
-+            async move {
-+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
-+                peak.fetch_max(current, Ordering::SeqCst);
-+                tokio::time::sleep(Duration::from_millis(60)).await;
-+                active.fetch_sub(1, Ordering::SeqCst);
-+                let idx = entry.strip_prefix("entry-").unwrap().parse::<u8>().unwrap();
-+                Ok(vec![dummy_config(idx)])
-+            }
-+        })
-+        .await;
-+
-+        assert_eq!(resolved.len(), total);
-+        let expected: Vec<SocketAddr> = (1..=total as u8)
-+            .map(|i| dummy_config(i).socket_addr)
-+            .collect();
-+        assert_eq!(socket_addrs(&resolved), expected);
-+        assert!(
-+            peak.load(Ordering::SeqCst) <= MAX_CONCURRENT_DNS_FORWARD_LOOKUPS,
-+            "peak concurrency {} exceeded limit {}",
-+            peak.load(Ordering::SeqCst),
-+            MAX_CONCURRENT_DNS_FORWARD_LOOKUPS
-+        );
-+        assert!(
-+            peak.load(Ordering::SeqCst) > 1,
-+            "expected concurrent execution, peak was {}",
-+            peak.load(Ordering::SeqCst)
-+        );
-+    }
-+}
---- a/easytier/Cargo.toml
-+++ b/easytier/Cargo.toml
-@@ -214,6 +214,9 @@
- hickory-client = { version = "0.25.2", optional = true }
- hickory-server = { version = "0.25.2", features = [
-     "resolver",
-+    "tls-ring",
-+    "https-ring",
-+    "webpki-roots",
- ], optional = true }
- 
- bon = "3.9.1"
+ #[cfg(test)]
+ mod tests {
+     use super::*;

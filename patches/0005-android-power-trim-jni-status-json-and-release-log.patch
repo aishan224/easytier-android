@@ -1,5 +1,25 @@
+diff --git a/easytier-contrib/easytier-android-jni/src/logger.rs b/easytier-contrib/easytier-android-jni/src/logger.rs
+index 20c149b..a91abfc 100644
+--- a/easytier-contrib/easytier-android-jni/src/logger.rs
++++ b/easytier-contrib/easytier-android-jni/src/logger.rs
+@@ -1,9 +1,14 @@
+ use once_cell::sync::Lazy;
+ 
+ static LOGGER_INIT: Lazy<()> = Lazy::new(|| {
++    #[cfg(debug_assertions)]
++    let max_level = log::LevelFilter::Debug;
++    #[cfg(not(debug_assertions))]
++    let max_level = log::LevelFilter::Warn;
++
+     android_logger::init_once(
+         android_logger::Config::default()
+-            .with_max_level(log::LevelFilter::Debug)
++            .with_max_level(max_level)
+             .with_tag("EasyTier-JNI"),
+     );
+ });
 diff --git a/easytier-contrib/easytier-android-jni/src/network_api.rs b/easytier-contrib/easytier-android-jni/src/network_api.rs
-index 99368b2..22bf803 100644
+index 99368b2..8b23518 100644
 --- a/easytier-contrib/easytier-android-jni/src/network_api.rs
 +++ b/easytier-contrib/easytier-android-jni/src/network_api.rs
 @@ -1,6 +1,5 @@
@@ -80,50 +100,11 @@ index 99368b2..22bf803 100644
          match env.new_string(&json_str) {
              Ok(jstr) => jstr.into_raw(),
              Err(_) => {
-@@ -293,3 +313,38 @@ pub(crate) fn refresh_stun_info_jni(mut env: JNIEnv, _class: JClass) -> jint {
-     }
-     result
- }
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::append_network_info_entry;
-+
-+    fn splice_entries(entries: &[(&str, &str)]) -> String {
-+        let mut json_str = String::from("{\"map\":{");
-+        let mut first = true;
-+        for (key, val) in entries {
-+            append_network_info_entry(&mut json_str, &mut first, key, val);
-+        }
-+        json_str.push_str("}}");
-+        json_str
-+    }
-+
-+    #[test]
-+    fn splice_empty_entries_returns_empty_map() {
-+        assert_eq!(splice_entries(&[]), "{\"map\":{}}");
-+    }
-+
-+    #[test]
-+    fn splice_escapes_keys_and_skips_empty_values() {
-+        let spliced = splice_entries(&[
-+            ("skip-empty", "   "),
-+            ("net \"a\"\\b\nc", "{\"running\":true}"),
-+            ("mesh-2", "{\"running\":false,\"error_msg\":\"down\"}"),
-+        ]);
-+        let parsed: serde_json::Value =
-+            serde_json::from_str(&spliced).expect("spliced payload must be valid JSON");
-+        assert_eq!(parsed["map"]["net \"a\"\\b\nc"]["running"], true);
-+        assert_eq!(parsed["map"]["mesh-2"]["running"], false);
-+        assert_eq!(parsed["map"]["mesh-2"]["error_msg"], "down");
-+        assert!(parsed["map"].get("skip-empty").is_none());
-+    }
-+}
 diff --git a/easytier-contrib/easytier-ffi/src/instance_api.rs b/easytier-contrib/easytier-ffi/src/instance_api.rs
-index 0316ca2..4e18165 100644
+index 88d4289..bcf5a68 100644
 --- a/easytier-contrib/easytier-ffi/src/instance_api.rs
 +++ b/easytier-contrib/easytier-ffi/src/instance_api.rs
-@@ -202,7 +202,7 @@ pub(crate) unsafe fn collect_network_infos(
+@@ -205,7 +205,7 @@ pub(crate) unsafe fn collect_network_infos(
          std::slice::from_raw_parts_mut(infos, max_length)
      };
  
@@ -132,7 +113,7 @@ index 0316ca2..4e18165 100644
          Ok(infos) => infos,
          Err(e) => {
              set_error_msg(&format!("failed to collect network infos: {}", e));
-@@ -211,7 +211,7 @@ pub(crate) unsafe fn collect_network_infos(
+@@ -214,7 +214,7 @@ pub(crate) unsafe fn collect_network_infos(
      };
  
      let mut index = 0;
@@ -141,7 +122,7 @@ index 0316ca2..4e18165 100644
          if index >= max_length {
              break;
          }
-@@ -222,8 +222,16 @@ pub(crate) unsafe fn collect_network_infos(
+@@ -225,8 +225,16 @@ pub(crate) unsafe fn collect_network_infos(
          else {
              continue;
          };

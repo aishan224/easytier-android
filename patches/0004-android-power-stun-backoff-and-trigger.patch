@@ -1,0 +1,415 @@
+diff --git a/easytier-contrib/easytier-android-jni/src/lib.rs b/easytier-contrib/easytier-android-jni/src/lib.rs
+index 1b9e009..ae41b83 100644
+--- a/easytier-contrib/easytier-android-jni/src/lib.rs
++++ b/easytier-contrib/easytier-android-jni/src/lib.rs
+@@ -55,6 +55,22 @@ pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_setTunFd(
+     network_api::set_tun_fd_jni(env, class, inst_name, fd)
+ }
+ 
++/// Trigger immediate STUN redetection on all running network instances.
++///
++/// Java signature:
++/// `EasyTierJNI.refreshStunInfo(): Int`
++///
++/// Returns the number of notified instances (`>= 0`). On failure this returns
++/// `-1` and throws `RuntimeException` when an error message is available.
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_refreshStunInfo(
++    env: JNIEnv,
++    class: JClass,
++) -> jint {
++    logger::init();
++    network_api::refresh_stun_info_jni(env, class)
++}
++
+ /// Validate a TOML network config string.
+ ///
+ /// Java signature:
+diff --git a/easytier-contrib/easytier-android-jni/src/network_api.rs b/easytier-contrib/easytier-android-jni/src/network_api.rs
+index 7d11b10..99368b2 100644
+--- a/easytier-contrib/easytier-android-jni/src/network_api.rs
++++ b/easytier-contrib/easytier-android-jni/src/network_api.rs
+@@ -3,7 +3,7 @@ use std::{ffi::CStr, ptr};
+ use easytier::proto::api::manage::{NetworkInstanceRunningInfo, NetworkInstanceRunningInfoMap};
+ use easytier_ffi::{
+     KeyValuePair, collect_network_infos, delete_network_instance, free_string, list_instance,
+-    parse_config, retain_network_instance, run_network_instance, set_tun_fd,
++    parse_config, refresh_stun_info, retain_network_instance, run_network_instance, set_tun_fd,
+ };
+ use jni::JNIEnv;
+ use jni::objects::{JClass, JObjectArray, JString};
+@@ -283,3 +283,13 @@ pub(crate) fn list_instances_jni(mut env: JNIEnv, _class: JClass, max_length: ji
+         }
+     }
+ }
++
++pub(crate) fn refresh_stun_info_jni(mut env: JNIEnv, _class: JClass) -> jint {
++    let result = refresh_stun_info();
++    if result < 0
++        && let Some(error) = get_last_error()
++    {
++        throw_exception(&mut env, &error);
++    }
++    result
++}
+diff --git a/easytier-contrib/easytier-ffi/src/instance_api.rs b/easytier-contrib/easytier-ffi/src/instance_api.rs
+index 9a488ae..88d4289 100644
+--- a/easytier-contrib/easytier-ffi/src/instance_api.rs
++++ b/easytier-contrib/easytier-ffi/src/instance_api.rs
+@@ -308,3 +308,16 @@ pub(crate) unsafe fn list_instance(infos: *mut KeyValuePair, max_length: usize)
+ 
+     count as std::ffi::c_int
+ }
++
++pub(crate) fn refresh_stun_info() -> std::ffi::c_int {
++    if in_config_server_callback() {
++        set_error_msg("cannot refresh stun info from config server callback");
++        return -1;
++    }
++
++    let instances = ffi_context().manager.instances();
++    for instance in &instances {
++        instance.update_stun_info();
++    }
++    instances.len() as std::ffi::c_int
++}
+diff --git a/easytier-contrib/easytier-ffi/src/lib.rs b/easytier-contrib/easytier-ffi/src/lib.rs
+index 6c332c8..557d028 100644
+--- a/easytier-contrib/easytier-ffi/src/lib.rs
++++ b/easytier-contrib/easytier-ffi/src/lib.rs
+@@ -196,6 +196,15 @@ pub unsafe extern "C" fn set_tun_fd(inst_name: *const c_char, fd: c_int) -> c_in
+     unsafe { instance_api::set_tun_fd(inst_name, fd) }
+ }
+ 
++/// Trigger immediate STUN redetection on all running instances.
++///
++/// # Return
++/// Returns the number of notified instances (`>= 0`), or `-1` on failure.
++#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
++pub extern "C" fn refresh_stun_info() -> c_int {
++    instance_api::refresh_stun_info()
++}
++
+ /// Call an exposed EasyTier RPC method using protobuf JSON.
+ ///
+ /// This generic bridge intentionally excludes instance lifecycle management
+diff --git a/easytier-core/src/connectivity/stun/collector.rs b/easytier-core/src/connectivity/stun/collector.rs
+index d715cce..2213a8e 100644
+--- a/easytier-core/src/connectivity/stun/collector.rs
++++ b/easytier-core/src/connectivity/stun/collector.rs
+@@ -74,6 +74,44 @@ where
+     async fn get_udp_port_mapping_with_socket(&self, socket: Arc<S>) -> anyhow::Result<SocketAddr>;
+ }
+ 
++const IPV4_INITIAL_RETRY_SECS: u64 = 10;
++const IPV6_INITIAL_RETRY_SECS: u64 = 60;
++#[cfg(target_os = "android")]
++const IPV4_MAX_RETRY_SECS: u64 = 600;
++#[cfg(not(target_os = "android"))]
++const IPV4_MAX_RETRY_SECS: u64 = IPV4_INITIAL_RETRY_SECS;
++#[cfg(target_os = "android")]
++const IPV6_MAX_RETRY_SECS: u64 = 600;
++#[cfg(not(target_os = "android"))]
++const IPV6_MAX_RETRY_SECS: u64 = IPV6_INITIAL_RETRY_SECS;
++
++#[derive(Debug, Clone, Copy)]
++struct StunRetryBackoff {
++    initial_secs: u64,
++    max_secs: u64,
++    next_secs: u64,
++}
++
++impl StunRetryBackoff {
++    fn new(initial_secs: u64, max_secs: u64) -> Self {
++        Self {
++            initial_secs,
++            max_secs: max_secs.max(initial_secs),
++            next_secs: initial_secs,
++        }
++    }
++
++    fn next_delay_secs(&mut self) -> u64 {
++        let delay = self.next_secs;
++        self.next_secs = self.next_secs.saturating_mul(2).min(self.max_secs);
++        delay
++    }
++
++    fn reset(&mut self) {
++        self.next_secs = self.initial_secs;
++    }
++}
++
+ pub struct StunInfoCollector<R, D: ?Sized>
+ where
+     R: StunSocketRuntime,
+@@ -293,8 +331,17 @@ where
+         let nat_test_time = self.nat_test_result_time.clone();
+         let redetect_notify = self.redetect_notify.clone();
+         self.tasks.lock().unwrap().spawn(async move {
++            let mut backoff = StunRetryBackoff::new(IPV4_INITIAL_RETRY_SECS, IPV4_MAX_RETRY_SECS);
+             loop {
++                let notified = redetect_notify.notified();
++                tokio::pin!(notified);
++                notified.as_mut().enable();
+                 let servers = sampled_servers(&stun_servers.read().unwrap());
++                if servers.is_empty() {
++                    backoff.reset();
++                    notified.await;
++                    continue;
++                }
+                 let detector = UdpNatTypeDetector::new(
+                     runtime.clone(),
+                     dns.clone(),
+@@ -322,20 +369,26 @@ where
+                     }
+                 }
+ 
+-                let mut sleep_sec = 10;
+-                if let Ok(result) = result {
++                let succeeded = if let Ok(result) = result {
+                     *nat_test_time.write().unwrap() = unix_timestamp();
+                     let completed_extra_test = result.extra_bind_test.is_some();
+                     *udp_nat_test_result.write().unwrap() = Some(result);
+-                    if nat_type != NatType::Unknown
++                    nat_type != NatType::Unknown
+                         && (nat_type != NatType::Symmetric || completed_extra_test)
+-                    {
+-                        sleep_sec = 600;
+-                    }
+-                }
++                } else {
++                    false
++                };
++                let sleep_sec = if succeeded {
++                    backoff.reset();
++                    600
++                } else {
++                    backoff.next_delay_secs()
++                };
+ 
+                 tokio::select! {
+-                    _ = redetect_notify.notified() => {}
++                    _ = redetect_notify.notified() => {
++                        backoff.reset();
++                    }
+                     _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
+                 }
+             }
+@@ -349,8 +402,17 @@ where
+         let nat_test_time = self.nat_test_result_time.clone();
+         let redetect_notify = self.redetect_notify.clone();
+         self.tasks.lock().unwrap().spawn(async move {
++            let mut backoff = StunRetryBackoff::new(IPV4_INITIAL_RETRY_SECS, IPV4_MAX_RETRY_SECS);
+             loop {
++                let notified = redetect_notify.notified();
++                tokio::pin!(notified);
++                notified.as_mut().enable();
+                 let servers = sampled_servers(&tcp_stun_servers.read().unwrap());
++                if servers.is_empty() {
++                    backoff.reset();
++                    notified.await;
++                    continue;
++                }
+                 let detector = TcpNatTypeDetector::new(
+                     runtime.clone(),
+                     dns.clone(),
+@@ -361,18 +423,25 @@ where
+                 let result = detector.detect_nat_type(0).await;
+                 tracing::debug!(?result, "finish tcp nat type detect");
+ 
+-                let mut sleep_sec = 10;
+-                if let Ok(result) = result {
++                let succeeded = if let Ok(result) = result {
+                     *nat_test_time.write().unwrap() = unix_timestamp();
+                     let nat_type = result.nat_type();
+                     *tcp_nat_test_result.write().unwrap() = Some(result);
+-                    if nat_type != NatType::Unknown {
+-                        sleep_sec = 600;
+-                    }
+-                }
++                    nat_type != NatType::Unknown
++                } else {
++                    false
++                };
++                let sleep_sec = if succeeded {
++                    backoff.reset();
++                    600
++                } else {
++                    backoff.next_delay_secs()
++                };
+ 
+                 tokio::select! {
+-                    _ = redetect_notify.notified() => {}
++                    _ = redetect_notify.notified() => {
++                        backoff.reset();
++                    }
+                     _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
+                 }
+             }
+@@ -387,15 +456,28 @@ where
+         let public_ipv6 = self.public_ipv6.clone();
+         let redetect_notify = self.redetect_notify.clone();
+         self.tasks.lock().unwrap().spawn(async move {
++            let mut backoff = StunRetryBackoff::new(IPV6_INITIAL_RETRY_SECS, IPV6_MAX_RETRY_SECS);
+             loop {
++                let notified = redetect_notify.notified();
++                tokio::pin!(notified);
++                notified.as_mut().enable();
+                 let servers = stun_servers_v6.read().unwrap().clone();
+-                let mut ip = Self::get_public_ipv6(
+-                    runtime.clone(),
+-                    dns.clone(),
+-                    udp_socket_context.clone(),
+-                    &servers,
+-                )
+-                .await;
++                if servers.is_empty() && tcp_stun_servers_v6.is_empty() {
++                    backoff.reset();
++                    notified.await;
++                    continue;
++                }
++                let mut ip = if servers.is_empty() {
++                    None
++                } else {
++                    Self::get_public_ipv6(
++                        runtime.clone(),
++                        dns.clone(),
++                        udp_socket_context.clone(),
++                        &servers,
++                    )
++                    .await
++                };
+                 if ip.is_none() && !tcp_stun_servers_v6.is_empty() {
+                     ip = Self::get_tcp_public_ipv6(
+                         runtime.clone(),
+@@ -407,15 +489,18 @@ where
+                 }
+                 if let Some(ip) = ip {
+                     *public_ipv6.write().unwrap() = Some(ip);
++                    backoff.reset();
+                 }
+ 
+-                let sleep_sec = if public_ipv6.read().unwrap().is_none() {
+-                    60
+-                } else {
++                let sleep_sec = if ip.is_some() || public_ipv6.read().unwrap().is_some() {
+                     360
++                } else {
++                    backoff.next_delay_secs()
+                 };
+                 tokio::select! {
+-                    _ = redetect_notify.notified() => {}
++                    _ = redetect_notify.notified() => {
++                        backoff.reset();
++                    }
+                     _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
+                 }
+             }
+diff --git a/easytier-core/src/instance/config.rs b/easytier-core/src/instance/config.rs
+index c86d4ab..6966558 100644
+--- a/easytier-core/src/instance/config.rs
++++ b/easytier-core/src/instance/config.rs
+@@ -369,13 +369,22 @@ impl CoreInstanceConfig {
+         };
+         let stun_servers = config.get_stun_servers();
+         let default_stun = StunServerConfig::default();
+-        let tcp_stun_servers = config
+-            .get_tcp_stun_servers()
+-            .or_else(|| stun_servers.clone());
++        let tcp_stun_servers = config.get_tcp_stun_servers().or_else(|| {
++            if flags.disable_tcp_hole_punching || flags.disable_p2p {
++                None
++            } else {
++                stun_servers.clone()
++            }
++        });
+         let udp_v6_servers = config
+             .get_stun_servers_v6()
+             .or_else(|| stun_servers.as_ref().map(|_| Vec::new()));
+-        let tcp_v6_servers = if tcp_stun_servers.is_none() && udp_v6_servers.is_none() {
++        let tcp_v6_servers = if tcp_stun_servers.is_none()
++            && udp_v6_servers.is_none()
++            && flags.enable_ipv6
++            && !flags.disable_p2p
++            && !flags.disable_tcp_hole_punching
++        {
+             default_stun.tcp_v6_servers
+         } else {
+             Vec::new()
+@@ -414,9 +423,27 @@ impl CoreInstanceConfig {
+                     connectivity: host.connectivity,
+                 },
+                 stun: StunServerConfig {
+-                    udp_servers: stun_servers.unwrap_or(default_stun.udp_servers),
+-                    tcp_servers: tcp_stun_servers.unwrap_or(default_stun.tcp_servers),
+-                    udp_v6_servers: udp_v6_servers.unwrap_or(default_stun.udp_v6_servers),
++                    udp_servers: stun_servers.unwrap_or_else(|| {
++                        if flags.disable_udp_hole_punching || flags.disable_p2p {
++                            Vec::new()
++                        } else {
++                            default_stun.udp_servers
++                        }
++                    }),
++                    tcp_servers: tcp_stun_servers.unwrap_or_else(|| {
++                        if flags.disable_tcp_hole_punching || flags.disable_p2p {
++                            Vec::new()
++                        } else {
++                            default_stun.tcp_servers
++                        }
++                    }),
++                    udp_v6_servers: udp_v6_servers.unwrap_or_else(|| {
++                        if !flags.enable_ipv6 || flags.disable_p2p {
++                            Vec::new()
++                        } else {
++                            default_stun.udp_v6_servers
++                        }
++                    }),
+                     tcp_v6_servers,
+                 },
+                 endpoint_discovery: ManualEndpointDiscoveryConfig {
+diff --git a/easytier-core/src/instance/management.rs b/easytier-core/src/instance/management.rs
+index b8ec79e..3eb0607 100644
+--- a/easytier-core/src/instance/management.rs
++++ b/easytier-core/src/instance/management.rs
+@@ -77,6 +77,12 @@ where
+         self.instance_runtime.attach_tun_fd(fd)
+     }
+ 
++    pub fn update_stun_info(&self) {
++        if let Some(stun) = &self.stun {
++            stun.update_stun_info();
++        }
++    }
++
+     pub fn latest_error(&self) -> Option<String> {
+         self.latest_error.read().clone()
+     }
+diff --git a/easytier-core/src/instance/mod.rs b/easytier-core/src/instance/mod.rs
+index 17a7be8..f422c78 100644
+--- a/easytier-core/src/instance/mod.rs
++++ b/easytier-core/src/instance/mod.rs
+@@ -414,6 +414,7 @@ where
+     pub(super) operation: Mutex<()>,
+     pub(super) cancel: CancellationToken,
+     pub(super) peer_manager: Arc<PeerManagerCore>,
++    pub(super) stun: Option<Arc<dyn StunInfoProvider>>,
+     packet_plane: Arc<CorePacketPlane>,
+     pub(super) manual: Option<ManualConnectorManager<H>>,
+     #[cfg(feature = "derp")]
+@@ -536,6 +537,8 @@ where
+         let running_listeners = Arc::new(RunningListenerRegistry::default());
+         let stun = (connectivity_mode == CoreConnectivityMode::Full)
+             .then(|| Self::prepare_stun(&adapters, &config.connectivity));
++        let stun_provider: Option<Arc<dyn StunInfoProvider>> =
++            stun.as_ref().map(|stun| stun.clone() as Arc<dyn StunInfoProvider>);
+         let (peer_stun, foreign_rpc_registrar): (
+             Arc<dyn PeerStunInfoSource>,
+             Arc<dyn crate::peers::foreign_network::ForeignNetworkRpcRegistrar>,
+@@ -873,6 +876,7 @@ where
+             operation: Mutex::new(()),
+             cancel: CancellationToken::new(),
+             peer_manager,
++            stun: stun_provider,
+             packet_plane,
+             manual,
+             #[cfg(feature = "derp")]
