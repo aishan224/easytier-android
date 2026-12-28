@@ -616,7 +616,7 @@ class VpnController internal constructor(
             scope.launch {
                 screenSleepMonitor.refresh()
                 cancelIdleSleepAlarm()
-                exitSleep()
+                exitSleep(reason = "onAppForeground")
             }
         } else {
             scope.launch {
@@ -653,9 +653,9 @@ class VpnController internal constructor(
                 }
                 if (state.isUserEngaged && _isSleeping.value) {
                     cancelIdleSleepAlarm()
-                    scope.launch { exitSleep() }
+                    scope.launch { exitSleep(reason = state.wakeSource ?: "ScreenUnlocked") }
                 } else {
-                    evaluateScreenSleepState()
+                    evaluateScreenSleepState(wakeReason = state.wakeSource)
                 }
             }
         }
@@ -1634,7 +1634,8 @@ class VpnController internal constructor(
             }
         }
         screenSleepMonitor.refresh()
-        evaluateScreenSleepState()?.join()
+        val alarmWakeReason = if (kind == SleepAlarmKind.ScheduleBoundary) "ScheduleBoundaryAlarm" else null
+        evaluateScreenSleepState(wakeReason = alarmWakeReason)?.join()
     }
 
     /** 停止服务（引擎 + TUN 全停）。 */
@@ -1915,7 +1916,7 @@ class VpnController internal constructor(
             minuteOfDay = currentMinuteOfDay(nowMillis),
         )
 
-    private suspend fun evaluateScreenSleepState(): Job? =
+    private suspend fun evaluateScreenSleepState(wakeReason: String? = null): Job? =
         sleepEvalMutex.withLock {
             if (!_serviceRunning.value) {
                 cancelAllSleepAlarms()
@@ -1962,12 +1963,26 @@ class VpnController internal constructor(
                 SleepDecision.Awake -> {
                     cancelIdleSleepAlarm()
                     if (_isSleeping.value) {
-                        scope.launch { exitSleep() }
+                        val reason = wakeReason ?: resolvePolicyAwakeReason(opts, state)
+                        scope.launch { exitSleep(reason = reason) }
                     } else {
                         null
                     }
                 }
             }
+        }
+
+    private fun resolvePolicyAwakeReason(
+        opts: ScreenSleepOptions,
+        state: ScreenSleepSnapshot,
+    ): String =
+        when {
+            opts.idleSleepMinutes <= 0 -> "IdleSleepDisabled"
+            state.isUserEngaged -> "UserEngaged"
+            opts.keepAwakeWhileCharging && state.isCharging -> "Charging"
+            opts.keepAwakeOnWirelessDebugging && state.isWirelessDebugging -> "WirelessDebugging"
+            opts.scheduleEnabled -> "ScheduleEnded"
+            else -> "PolicyAwake"
         }
 
     /**
@@ -2096,10 +2111,10 @@ class VpnController internal constructor(
         stopAllEngineInstances { lifecycleEpoch.get() == sleepEpoch }
     }
 
-    internal suspend fun exitSleep() {
+    internal suspend fun exitSleep(reason: String = "Direct") {
         startMutex.withLock {
             if (!isServiceActive() || !_isSleeping.value) return@withLock
-            platform.logI(TAG, "退出无流量休眠：恢复网络监听与核心实例")
+            platform.logI(TAG, "退出无流量休眠（来源=$reason）：恢复网络监听与核心实例")
             val wakeEpoch = lifecycleEpoch.incrementAndGet()
             _isSleeping.value = false
             cancelIdleSleepAlarm()

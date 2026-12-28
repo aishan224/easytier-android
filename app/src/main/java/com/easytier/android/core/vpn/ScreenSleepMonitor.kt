@@ -23,6 +23,7 @@ internal data class ScreenSleepSnapshot(
     val userUnlocked: Boolean = screenInteractive,
     val isCharging: Boolean,
     val isWirelessDebugging: Boolean,
+    val wakeSource: String? = null,
 ) {
     /** 仅当屏幕处于交互态且锁屏已解除时，才视为用户正在主动使用设备。 */
     val isUserEngaged: Boolean
@@ -244,12 +245,13 @@ internal class ScreenSleepMonitor(
             currentSnapshotLocked()
         }
 
-    private fun currentSnapshotLocked() =
+    private fun currentSnapshotLocked(wakeSource: String? = null) =
         ScreenSleepSnapshot(
             screenInteractive = screenInteractive,
             userUnlocked = userUnlocked,
             isCharging = isCharging,
             isWirelessDebugging = isWirelessDebugging,
+            wakeSource = wakeSource,
         )
 
     private val unlockRecheckRunnable =
@@ -278,7 +280,7 @@ internal class ScreenSleepMonitor(
                             val changed = !screenInteractive || !userUnlocked
                             screenInteractive = true
                             userUnlocked = true
-                            if (changed) currentSnapshotLocked() else null
+                            if (changed) currentSnapshotLocked(wakeSource = WAKE_SOURCE_KEYGUARD_RECHECK) else null
                         }
 
                         else -> {
@@ -315,7 +317,9 @@ internal class ScreenSleepMonitor(
                             null
                         } else {
                             isWirelessDebugging = enabled
-                            currentSnapshotLocked()
+                            currentSnapshotLocked(
+                                wakeSource = if (enabled) WAKE_SOURCE_WIRELESS_DEBUGGING else null,
+                            )
                         }
                     }
                 if (snapshot != null) {
@@ -347,7 +351,7 @@ internal class ScreenSleepMonitor(
                         val snapshot =
                             synchronized(stateLock) {
                                 isCharging = true
-                                currentSnapshotLocked()
+                                currentSnapshotLocked(wakeSource = WAKE_SOURCE_POWER_CONNECTED)
                             }
                         onStateChanged(snapshot)
                     }
@@ -364,7 +368,11 @@ internal class ScreenSleepMonitor(
                     Intent.ACTION_TIME_CHANGED,
                     Intent.ACTION_TIMEZONE_CHANGED,
                     -> {
-                        onStateChanged(currentSnapshot())
+                        val snapshot =
+                            synchronized(stateLock) {
+                                currentSnapshotLocked(wakeSource = WAKE_SOURCE_TIME_CHANGED)
+                            }
+                        onStateChanged(snapshot)
                     }
                 }
             }
@@ -500,7 +508,9 @@ internal class ScreenSleepMonitor(
                         scheduleNextUnlockRecheckLocked(resetAttempts = !wasInteractive)
                     }
                     if (!wasInteractive || unlockedNow != wasUnlocked) {
-                        currentSnapshotLocked()
+                        currentSnapshotLocked(
+                            wakeSource = if (unlockedNow) WAKE_SOURCE_DISPLAY_LISTENER else null,
+                        )
                     } else {
                         null
                     }
@@ -537,7 +547,9 @@ internal class ScreenSleepMonitor(
                 } else {
                     scheduleNextUnlockRecheckLocked(resetAttempts = true)
                 }
-                currentSnapshotLocked()
+                currentSnapshotLocked(
+                    wakeSource = if (userUnlocked) WAKE_SOURCE_SCREEN_ON else null,
+                )
             }
         onStateChanged(snapshot)
     }
@@ -548,7 +560,7 @@ internal class ScreenSleepMonitor(
                 screenInteractive = true
                 userUnlocked = true
                 cancelUnlockRecheckLocked()
-                currentSnapshotLocked()
+                currentSnapshotLocked(wakeSource = WAKE_SOURCE_USER_PRESENT)
             }
         onStateChanged(snapshot)
     }
@@ -598,6 +610,13 @@ internal class ScreenSleepMonitor(
     companion object {
         private const val TAG = "ScreenSleepMonitor"
         internal const val ADB_WIFI_ENABLED = "adb_wifi_enabled"
+        internal const val WAKE_SOURCE_USER_PRESENT = "ACTION_USER_PRESENT"
+        internal const val WAKE_SOURCE_SCREEN_ON = "ACTION_SCREEN_ON"
+        internal const val WAKE_SOURCE_DISPLAY_LISTENER = "DisplayListener"
+        internal const val WAKE_SOURCE_KEYGUARD_RECHECK = "KeyguardRecheck"
+        internal const val WAKE_SOURCE_POWER_CONNECTED = "PowerConnected"
+        internal const val WAKE_SOURCE_WIRELESS_DEBUGGING = "WirelessDebugging"
+        internal const val WAKE_SOURCE_TIME_CHANGED = "TimeChanged"
         internal val UNLOCK_RECHECK_DELAYS_MS = longArrayOf(250L, 600L, 1_200L, 2_000L)
         internal const val MAX_UNLOCK_RECHECK_ATTEMPTS = 90
     }

@@ -60,6 +60,7 @@ class ScreenSleepMonitorTest {
             assertTrue(unlocked.screenInteractive)
             assertTrue(unlocked.userUnlocked)
             assertTrue(unlocked.isUserEngaged)
+            assertEquals(ScreenSleepMonitor.WAKE_SOURCE_USER_PRESENT, unlocked.wakeSource)
 
             // Screen turns off -> non-interactive and locked
             shadowPower.setIsInteractive(false)
@@ -170,6 +171,7 @@ class ScreenSleepMonitorTest {
             assertTrue(recovered.screenInteractive)
             assertTrue(recovered.userUnlocked)
             assertTrue(recovered.isUserEngaged)
+            assertEquals(ScreenSleepMonitor.WAKE_SOURCE_KEYGUARD_RECHECK, recovered.wakeSource)
         } finally {
             monitor.stop()
         }
@@ -247,6 +249,7 @@ class ScreenSleepMonitorTest {
             shadowKeyguard.setKeyguardLocked(false)
             monitor.onDefaultDisplayChanged()
             assertTrue(snapshots.last().isUserEngaged)
+            assertEquals(ScreenSleepMonitor.WAKE_SOURCE_DISPLAY_LISTENER, snapshots.last().wakeSource)
         } finally {
             monitor.stop()
         }
