@@ -6,12 +6,15 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.database.ContentObserver
+import android.hardware.display.DisplayManager
 import android.os.BatteryManager
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
+import android.view.Display
+import androidx.core.content.ContextCompat
 import java.util.Calendar
 import java.util.TimeZone
 
@@ -198,17 +201,27 @@ internal class ScreenSleepMonitor(
     private val onStateChanged: (state: ScreenSleepSnapshot) -> Unit,
 ) : ScreenSleepController {
     private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
     private val keyguardManager = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    private val displayManager = appContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+
+    private val stateLock = Any()
 
     @Volatile
-    private var registered = false
+    private var receiverRegistered = false
+
+    @Volatile
+    private var displayListenerRegistered = false
 
     @Volatile
     private var observerRegistered = false
 
+    private var unlockRecheckScheduled = false
+    private var unlockRecheckAttempt = 0
+
     override val isStarted: Boolean
-        get() = registered
+        get() = receiverRegistered || displayListenerRegistered
 
     @Volatile
     override var screenInteractive: Boolean = true
@@ -226,7 +239,12 @@ internal class ScreenSleepMonitor(
     var isWirelessDebugging: Boolean = false
         private set
 
-    override fun currentSnapshot() =
+    override fun currentSnapshot(): ScreenSleepSnapshot =
+        synchronized(stateLock) {
+            currentSnapshotLocked()
+        }
+
+    private fun currentSnapshotLocked() =
         ScreenSleepSnapshot(
             screenInteractive = screenInteractive,
             userUnlocked = userUnlocked,
@@ -234,13 +252,74 @@ internal class ScreenSleepMonitor(
             isWirelessDebugging = isWirelessDebugging,
         )
 
+    private val unlockRecheckRunnable =
+        Runnable {
+            if (!isStarted) return@Runnable
+            val interactive = queryScreenInteractive()
+            val unlocked = interactive && !queryKeyguardLocked()
+            val snapshotToEmit =
+                synchronized(stateLock) {
+                    unlockRecheckScheduled = false
+                    if (!isStarted) {
+                        unlockRecheckAttempt = 0
+                        return@synchronized null
+                    }
+                    when {
+                        !interactive -> {
+                            unlockRecheckAttempt = 0
+                            val changed = screenInteractive || userUnlocked
+                            screenInteractive = false
+                            userUnlocked = false
+                            if (changed) currentSnapshotLocked() else null
+                        }
+
+                        unlocked -> {
+                            unlockRecheckAttempt = 0
+                            val changed = !screenInteractive || !userUnlocked
+                            screenInteractive = true
+                            userUnlocked = true
+                            if (changed) currentSnapshotLocked() else null
+                        }
+
+                        else -> {
+                            screenInteractive = true
+                            scheduleNextUnlockRecheckLocked()
+                            null
+                        }
+                    }
+                }
+            if (snapshotToEmit != null) {
+                onStateChanged(snapshotToEmit)
+            }
+        }
+
+    private val displayListener =
+        object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+
+            override fun onDisplayRemoved(displayId: Int) = Unit
+
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId != Display.DEFAULT_DISPLAY || !isStarted) return
+                onDefaultDisplayChanged()
+            }
+        }
+
     private val wirelessDebuggingObserver =
-        object : ContentObserver(Handler(Looper.getMainLooper())) {
+        object : ContentObserver(mainHandler) {
             override fun onChange(selfChange: Boolean) {
                 val enabled = queryWirelessDebugging()
-                if (enabled != isWirelessDebugging) {
-                    isWirelessDebugging = enabled
-                    onStateChanged(currentSnapshot())
+                val snapshot =
+                    synchronized(stateLock) {
+                        if (enabled == isWirelessDebugging) {
+                            null
+                        } else {
+                            isWirelessDebugging = enabled
+                            currentSnapshotLocked()
+                        }
+                    }
+                if (snapshot != null) {
+                    onStateChanged(snapshot)
                 }
             }
         }
@@ -253,31 +332,33 @@ internal class ScreenSleepMonitor(
             ) {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
-                        screenInteractive = false
-                        userUnlocked = false
-                        onStateChanged(currentSnapshot())
+                        handleScreenOff()
                     }
 
                     Intent.ACTION_SCREEN_ON -> {
-                        screenInteractive = true
-                        userUnlocked = !queryKeyguardLocked()
-                        onStateChanged(currentSnapshot())
+                        handleScreenOn()
                     }
 
                     Intent.ACTION_USER_PRESENT -> {
-                        screenInteractive = true
-                        userUnlocked = true
-                        onStateChanged(currentSnapshot())
+                        handleUserPresent()
                     }
 
                     Intent.ACTION_POWER_CONNECTED -> {
-                        isCharging = true
-                        onStateChanged(currentSnapshot())
+                        val snapshot =
+                            synchronized(stateLock) {
+                                isCharging = true
+                                currentSnapshotLocked()
+                            }
+                        onStateChanged(snapshot)
                     }
 
                     Intent.ACTION_POWER_DISCONNECTED -> {
-                        isCharging = false
-                        onStateChanged(currentSnapshot())
+                        val snapshot =
+                            synchronized(stateLock) {
+                                isCharging = false
+                                currentSnapshotLocked()
+                            }
+                        onStateChanged(snapshot)
                     }
 
                     Intent.ACTION_TIME_CHANGED,
@@ -291,7 +372,7 @@ internal class ScreenSleepMonitor(
 
     /** 开始监听（幂等）。 */
     override fun start() {
-        if (registered) return
+        if (isStarted) return
         refresh()
         val filter =
             IntentFilter().apply {
@@ -304,10 +385,23 @@ internal class ScreenSleepMonitor(
                 addAction(Intent.ACTION_TIMEZONE_CHANGED)
             }
         runCatching {
-            appContext.registerReceiver(receiver, filter)
-            registered = true
+            ContextCompat.registerReceiver(
+                appContext,
+                receiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED,
+            )
+            receiverRegistered = true
         }.onFailure {
             Log.w(TAG, "注册亮屏/充电/时间广播监听失败: ${it.message}")
+        }
+        if (!displayListenerRegistered) {
+            runCatching {
+                displayManager?.registerDisplayListener(displayListener, mainHandler)
+                displayListenerRegistered = displayManager != null
+            }.onFailure {
+                Log.w(TAG, "注册屏幕显示状态监听失败: ${it.message}")
+            }
         }
         if (!observerRegistered) {
             runCatching {
@@ -324,16 +418,29 @@ internal class ScreenSleepMonitor(
                 Log.w(TAG, "注册无线调试状态监听失败: ${it.message}")
             }
         }
+        synchronized(stateLock) {
+            if (isStarted && screenInteractive && !userUnlocked) {
+                scheduleNextUnlockRecheckLocked(resetAttempts = true)
+            }
+        }
     }
 
     /** 停止监听（幂等）。 */
     override fun stop() {
-        if (registered) {
-            registered = false
+        if (receiverRegistered) {
+            receiverRegistered = false
             runCatching {
                 appContext.unregisterReceiver(receiver)
             }.onFailure {
                 Log.w(TAG, "注销亮屏/充电/时间广播监听失败: ${it.message}")
+            }
+        }
+        if (displayListenerRegistered) {
+            displayListenerRegistered = false
+            runCatching {
+                displayManager?.unregisterDisplayListener(displayListener)
+            }.onFailure {
+                Log.w(TAG, "注销屏幕显示状态监听失败: ${it.message}")
             }
         }
         if (observerRegistered) {
@@ -344,16 +451,127 @@ internal class ScreenSleepMonitor(
                 Log.w(TAG, "注销无线调试状态监听失败: ${it.message}")
             }
         }
+        synchronized(stateLock) {
+            cancelUnlockRecheckLocked()
+        }
     }
 
     /** 主动刷新当前状态快照。 */
     override fun refresh(): ScreenSleepSnapshot {
         val interactive = queryScreenInteractive()
-        screenInteractive = interactive
-        userUnlocked = interactive && !queryKeyguardLocked()
-        isCharging = queryCharging()
-        isWirelessDebugging = queryWirelessDebugging()
-        return currentSnapshot()
+        val unlocked = interactive && !queryKeyguardLocked()
+        val charging = queryCharging()
+        val wirelessDebugging = queryWirelessDebugging()
+        return synchronized(stateLock) {
+            screenInteractive = interactive
+            userUnlocked = unlocked
+            isCharging = charging
+            isWirelessDebugging = wirelessDebugging
+            if (!interactive || unlocked) {
+                cancelUnlockRecheckLocked()
+            } else if (isStarted) {
+                scheduleNextUnlockRecheckLocked(resetAttempts = false)
+            }
+            currentSnapshotLocked()
+        }
+    }
+
+    internal fun onDefaultDisplayChanged() {
+        val interactive = queryScreenInteractive()
+        val keyguardLocked = if (interactive) queryKeyguardLocked() else true
+        val snapshotToEmit =
+            synchronized(stateLock) {
+                if (!isStarted) return@synchronized null
+                if (!interactive) {
+                    val changed = screenInteractive || userUnlocked
+                    screenInteractive = false
+                    userUnlocked = false
+                    cancelUnlockRecheckLocked()
+                    if (changed) currentSnapshotLocked() else null
+                } else {
+                    val wasInteractive = screenInteractive
+                    val wasUnlocked = userUnlocked
+                    val unlockedNow = wasUnlocked || !keyguardLocked
+                    screenInteractive = true
+                    userUnlocked = unlockedNow
+                    if (unlockedNow) {
+                        cancelUnlockRecheckLocked()
+                    } else {
+                        scheduleNextUnlockRecheckLocked(resetAttempts = !wasInteractive)
+                    }
+                    if (!wasInteractive || unlockedNow != wasUnlocked) {
+                        currentSnapshotLocked()
+                    } else {
+                        null
+                    }
+                }
+            }
+        if (snapshotToEmit != null) {
+            onStateChanged(snapshotToEmit)
+        }
+    }
+
+    private fun handleScreenOff() {
+        val snapshot =
+            synchronized(stateLock) {
+                screenInteractive = false
+                userUnlocked = false
+                cancelUnlockRecheckLocked()
+                currentSnapshotLocked()
+            }
+        onStateChanged(snapshot)
+    }
+
+    private fun handleScreenOn() {
+        val keyguardLocked = queryKeyguardLocked()
+        val snapshot =
+            synchronized(stateLock) {
+                screenInteractive = true
+                // 息屏指纹/人脸直解场景下 ACTION_USER_PRESENT 可能先于 ACTION_SCREEN_ON 到达，
+                // 此时不能用瞬时未收敛的 keyguardLocked 将已解锁状态覆盖回 false。
+                if (!userUnlocked) {
+                    userUnlocked = !keyguardLocked
+                }
+                if (userUnlocked) {
+                    cancelUnlockRecheckLocked()
+                } else {
+                    scheduleNextUnlockRecheckLocked(resetAttempts = true)
+                }
+                currentSnapshotLocked()
+            }
+        onStateChanged(snapshot)
+    }
+
+    private fun handleUserPresent() {
+        val snapshot =
+            synchronized(stateLock) {
+                screenInteractive = true
+                userUnlocked = true
+                cancelUnlockRecheckLocked()
+                currentSnapshotLocked()
+            }
+        onStateChanged(snapshot)
+    }
+
+    private fun scheduleNextUnlockRecheckLocked(resetAttempts: Boolean = false) {
+        if (!isStarted) return
+        if (resetAttempts) {
+            mainHandler.removeCallbacks(unlockRecheckRunnable)
+            unlockRecheckScheduled = false
+            unlockRecheckAttempt = 0
+        }
+        if (unlockRecheckScheduled || unlockRecheckAttempt >= MAX_UNLOCK_RECHECK_ATTEMPTS) return
+        val delayMs =
+            UNLOCK_RECHECK_DELAYS_MS[unlockRecheckAttempt.coerceAtMost(UNLOCK_RECHECK_DELAYS_MS.lastIndex)]
+        unlockRecheckAttempt++
+        unlockRecheckScheduled = true
+        mainHandler.postDelayed(unlockRecheckRunnable, delayMs)
+    }
+
+    private fun cancelUnlockRecheckLocked() {
+        unlockRecheckScheduled = false
+        unlockRecheckAttempt = 0
+        mainHandler.removeCallbacks(unlockRecheckRunnable)
     }
 
     private fun queryScreenInteractive(): Boolean = runCatching { powerManager?.isInteractive ?: true }.getOrDefault(true)
@@ -380,5 +598,7 @@ internal class ScreenSleepMonitor(
     companion object {
         private const val TAG = "ScreenSleepMonitor"
         internal const val ADB_WIFI_ENABLED = "adb_wifi_enabled"
+        internal val UNLOCK_RECHECK_DELAYS_MS = longArrayOf(250L, 600L, 1_200L, 2_000L)
+        internal const val MAX_UNLOCK_RECHECK_ATTEMPTS = 90
     }
 }

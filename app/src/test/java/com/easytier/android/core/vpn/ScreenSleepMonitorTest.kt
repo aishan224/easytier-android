@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Looper
 import android.os.PowerManager
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -14,6 +15,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -135,5 +137,153 @@ class ScreenSleepMonitorTest {
         assertFalse(offSnapshot.screenInteractive)
         assertFalse(offSnapshot.userUnlocked)
         assertFalse(offSnapshot.isUserEngaged)
+    }
+
+    @Test
+    fun missingUserPresentBroadcastIsRecoveredByKeyguardUnlockRecheck() {
+        val app: Application = RuntimeEnvironment.getApplication()
+        val powerManager = app.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val keyguardManager = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        val shadowPower = shadowOf(powerManager)
+        val shadowKeyguard = shadowOf(keyguardManager)
+
+        shadowPower.setIsInteractive(false)
+        shadowKeyguard.setKeyguardLocked(true)
+
+        val snapshots = mutableListOf<ScreenSleepSnapshot>()
+        val monitor = ScreenSleepMonitor(app) { snapshots.add(it) }
+        monitor.start()
+        try {
+            // Screen turns on while lock screen is still active
+            shadowPower.setIsInteractive(true)
+            shadowKeyguard.setKeyguardLocked(true)
+            app.sendBroadcast(Intent(Intent.ACTION_SCREEN_ON))
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertFalse(snapshots.last().isUserEngaged)
+
+            // User unlocks (e.g. fingerprint / OEM ROM drops ACTION_USER_PRESENT)
+            shadowKeyguard.setKeyguardLocked(false)
+            shadowOf(Looper.getMainLooper()).idleFor(300L, TimeUnit.MILLISECONDS)
+
+            val recovered = snapshots.last()
+            assertTrue(recovered.screenInteractive)
+            assertTrue(recovered.userUnlocked)
+            assertTrue(recovered.isUserEngaged)
+        } finally {
+            monitor.stop()
+        }
+    }
+
+    @Test
+    fun userPresentBeforeScreenOnIsNotRegressedByTransientKeyguardLock() {
+        val app: Application = RuntimeEnvironment.getApplication()
+        val powerManager = app.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val keyguardManager = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        val shadowPower = shadowOf(powerManager)
+        val shadowKeyguard = shadowOf(keyguardManager)
+
+        shadowPower.setIsInteractive(false)
+        shadowKeyguard.setKeyguardLocked(true)
+
+        val snapshots = mutableListOf<ScreenSleepSnapshot>()
+        val monitor = ScreenSleepMonitor(app) { snapshots.add(it) }
+        monitor.start()
+        try {
+            // Biometric unlock from AOD may deliver ACTION_USER_PRESENT before ACTION_SCREEN_ON
+            shadowPower.setIsInteractive(true)
+            app.sendBroadcast(Intent(Intent.ACTION_USER_PRESENT))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(snapshots.last().isUserEngaged)
+
+            // Transient keyguardLocked=true during trailing ACTION_SCREEN_ON must not regress userUnlocked
+            shadowKeyguard.setKeyguardLocked(true)
+            app.sendBroadcast(Intent(Intent.ACTION_SCREEN_ON))
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertTrue(snapshots.last().screenInteractive)
+            assertTrue(snapshots.last().userUnlocked)
+            assertTrue(snapshots.last().isUserEngaged)
+        } finally {
+            monitor.stop()
+        }
+    }
+
+    @Test
+    fun defaultDisplayChangeWakesWithoutScreenOnOrUserPresentBroadcasts() {
+        val app: Application = RuntimeEnvironment.getApplication()
+        val powerManager = app.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val keyguardManager = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        val shadowPower = shadowOf(powerManager)
+        val shadowKeyguard = shadowOf(keyguardManager)
+
+        shadowPower.setIsInteractive(false)
+        shadowKeyguard.setKeyguardLocked(true)
+
+        val snapshots = mutableListOf<ScreenSleepSnapshot>()
+        val monitor = ScreenSleepMonitor(app) { snapshots.add(it) }
+        monitor.start()
+        try {
+            // Screen wakes on lock screen with no ACTION_SCREEN_ON broadcast
+            shadowPower.setIsInteractive(true)
+            shadowKeyguard.setKeyguardLocked(true)
+            monitor.onDefaultDisplayChanged()
+            assertTrue(snapshots.last().screenInteractive)
+            assertFalse(snapshots.last().userUnlocked)
+
+            // User unlocks with no ACTION_USER_PRESENT broadcast -> recheck wakes monitor
+            shadowKeyguard.setKeyguardLocked(false)
+            shadowOf(Looper.getMainLooper()).idleFor(300L, TimeUnit.MILLISECONDS)
+            assertTrue(snapshots.last().isUserEngaged)
+
+            // Screen turns off without ACTION_SCREEN_OFF -> display callback marks disengaged
+            shadowPower.setIsInteractive(false)
+            monitor.onDefaultDisplayChanged()
+            assertFalse(snapshots.last().screenInteractive)
+            assertFalse(snapshots.last().isUserEngaged)
+
+            // Screen wakes already unlocked -> display callback wakes immediately
+            shadowPower.setIsInteractive(true)
+            shadowKeyguard.setKeyguardLocked(false)
+            monitor.onDefaultDisplayChanged()
+            assertTrue(snapshots.last().isUserEngaged)
+        } finally {
+            monitor.stop()
+        }
+    }
+
+    @Test
+    fun screenOffCancelsPendingUnlockRecheck() {
+        val app: Application = RuntimeEnvironment.getApplication()
+        val powerManager = app.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val keyguardManager = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        val shadowPower = shadowOf(powerManager)
+        val shadowKeyguard = shadowOf(keyguardManager)
+
+        shadowPower.setIsInteractive(false)
+        shadowKeyguard.setKeyguardLocked(true)
+
+        val snapshots = mutableListOf<ScreenSleepSnapshot>()
+        val monitor = ScreenSleepMonitor(app) { snapshots.add(it) }
+        monitor.start()
+        try {
+            shadowPower.setIsInteractive(true)
+            shadowKeyguard.setKeyguardLocked(true)
+            app.sendBroadcast(Intent(Intent.ACTION_SCREEN_ON))
+            shadowOf(Looper.getMainLooper()).idle()
+
+            shadowPower.setIsInteractive(false)
+            app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+            shadowOf(Looper.getMainLooper()).idle()
+            val countAfterOff = snapshots.size
+
+            // Advancing looper after screen-off must not fire cancelled recheck or wake
+            shadowKeyguard.setKeyguardLocked(false)
+            shadowOf(Looper.getMainLooper()).idleFor(5_000L, TimeUnit.MILLISECONDS)
+            assertEquals(countAfterOff, snapshots.size)
+            assertFalse(monitor.currentSnapshot().isUserEngaged)
+        } finally {
+            monitor.stop()
+        }
     }
 }

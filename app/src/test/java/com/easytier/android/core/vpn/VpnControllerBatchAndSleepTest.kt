@@ -108,6 +108,9 @@ class VpnControllerBatchAndSleepTest {
         @Volatile
         var isWirelessDebugging: Boolean = false
 
+        @Volatile
+        var liveSnapshotOnRefresh: (() -> ScreenSleepSnapshot)? = null
+
         override fun currentSnapshot() =
             ScreenSleepSnapshot(
                 screenInteractive = screenInteractive,
@@ -116,7 +119,14 @@ class VpnControllerBatchAndSleepTest {
                 isWirelessDebugging = isWirelessDebugging,
             )
 
-        override fun refresh(): ScreenSleepSnapshot = currentSnapshot()
+        override fun refresh(): ScreenSleepSnapshot {
+            val live = liveSnapshotOnRefresh?.invoke() ?: return currentSnapshot()
+            screenInteractive = live.screenInteractive
+            userUnlocked = live.userUnlocked
+            isCharging = live.isCharging
+            isWirelessDebugging = live.isWirelessDebugging
+            return live
+        }
 
         override fun start() {
             isStarted = true
@@ -2410,6 +2420,103 @@ class VpnControllerBatchAndSleepTest {
                 assertEquals(0L, controller.idleSleepAlarmDeadlineSnapshot())
             } finally {
                 if (!allowSleepFgFinish.isCompleted) allowSleepFgFinish.complete(Unit)
+                controller.shutdown()
+                engine.shutdown()
+            }
+        }
+
+    @Test
+    fun `stale locked screen state refreshes on app foreground and before enterSleep`() =
+        runBlocking {
+            val bridge = CountingNativeBridge()
+            val elapsedMs = AtomicLong(10_000L)
+            val engine =
+                EasyTierEngine(
+                    appContext = null,
+                    nativeBridge = bridge,
+                    ioDispatcher = Dispatchers.IO,
+                    clockMs = { elapsedMs.get() },
+                )
+            val settingsSource =
+                FakeSettingsSource(
+                    AppSettings(
+                        enableVpn = false,
+                        idleSleepMinutes = 1,
+                        keepAwakeWhileCharging = false,
+                        keepAwakeOnWirelessDebugging = false,
+                    ),
+                )
+            val networks = listOf(network("refresh-net"))
+            val networksSource = FakeNetworksSource(networks)
+            val platform = FakePlatformBridge(elapsedMs = elapsedMs)
+            val connectivity = FakeConnectivityMonitor()
+            lateinit var sleepMonitor: FakeScreenSleepMonitor
+
+            val controller =
+                VpnController(
+                    engine = engine,
+                    settingsSource = settingsSource,
+                    networksSource = networksSource,
+                    platform = platform,
+                    connectivityMonitorFactory = { _, _ -> connectivity },
+                    screenSleepMonitorFactory = { onChanged ->
+                        FakeScreenSleepMonitor(
+                            initialInteractive = true,
+                            onStateChanged = onChanged,
+                        ).also { sleepMonitor = it }
+                    },
+                    dispatcher = Dispatchers.IO,
+                )
+            try {
+                delay(50L)
+                assertTrue(controller.startServiceWithNetworksAndAwait(networks).isSuccess)
+
+                // 1. Screen turns off and idle alarm arms, then OS unlocks without delivering a broadcast.
+                sleepMonitor.emitScreenOff()
+                awaitCondition { platform.scheduledIdleAlarmElapsedMs == 70_000L }
+
+                sleepMonitor.liveSnapshotOnRefresh = {
+                    ScreenSleepSnapshot(
+                        screenInteractive = true,
+                        userUnlocked = true,
+                        isCharging = false,
+                        isWirelessDebugging = false,
+                    )
+                }
+
+                // Firing idle alarm must refresh live OS state and refuse to sleep while unlocked.
+                elapsedMs.set(70_000L)
+                platform.fireIdleAlarm(controller)
+                assertFalse(controller.isSleeping.value)
+                assertTrue(sleepMonitor.isUserEngaged)
+
+                // 2. Actually enter sleep while locked, then open app while cached state is still locked.
+                sleepMonitor.liveSnapshotOnRefresh = null
+                sleepMonitor.emitScreenOff()
+                elapsedMs.addAndGet(120_000L)
+                controller.enterSleep()
+                assertTrue(controller.isSleeping.value)
+
+                sleepMonitor.liveSnapshotOnRefresh = {
+                    ScreenSleepSnapshot(
+                        screenInteractive = true,
+                        userUnlocked = true,
+                        isCharging = false,
+                        isWirelessDebugging = false,
+                    )
+                }
+                controller.onAppForeground()
+                awaitCondition {
+                    !controller.isSleeping.value &&
+                        sleepMonitor.isUserEngaged &&
+                        controller.runningConfigsSnapshot().keys == setOf("refresh-net")
+                }
+
+                // Subsequent idle sleep attempt must stay awake because onAppForeground refreshed monitor state.
+                elapsedMs.addAndGet(120_000L)
+                controller.enterSleep()
+                assertFalse(controller.isSleeping.value)
+            } finally {
                 controller.shutdown()
                 engine.shutdown()
             }

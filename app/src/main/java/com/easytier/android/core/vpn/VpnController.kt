@@ -609,17 +609,22 @@ class VpnController internal constructor(
     /** 是否需要用户授权 VPN（返回非 null 的 Intent 需交给 Activity 发起）。 */
     fun needsPermission(): Intent? = platform.prepareVpn()
 
-    /** 应用回到前台时：若处于自动休眠则立即恢复；若服务在跑则触发一次轻量 Wi-Fi 局域网组播发现脉冲。 */
+    /** 应用回到前台时：同步真实亮屏/解锁状态，若处于自动休眠则立即恢复；若服务在跑则触发一次轻量 Wi-Fi 局域网组播发现脉冲。 */
     fun onAppForeground() {
         if (!_serviceRunning.value) return
         if (_isSleeping.value) {
             scope.launch {
+                screenSleepMonitor.refresh()
                 cancelIdleSleepAlarm()
                 exitSleep()
             }
         } else {
             scope.launch {
                 if (_serviceRunning.value && !_isSleeping.value) {
+                    val refreshed = screenSleepMonitor.refresh()
+                    if (refreshed.isUserEngaged) {
+                        cancelIdleSleepAlarm()
+                    }
                     connectivityMonitor.triggerDiscoveryBurst()
                 }
             }
@@ -1613,6 +1618,7 @@ class VpnController internal constructor(
                 }
             }
         }
+        screenSleepMonitor.refresh()
         evaluateScreenSleepState()?.join()
     }
 
@@ -2027,7 +2033,7 @@ class VpnController internal constructor(
             startMutex.withLock {
                 if (!_serviceRunning.value || _isSleeping.value) return@withLock null
                 val opts = sleepOptions
-                val state = currentScreenSleepSnapshot()
+                val state = screenSleepMonitor.refresh()
                 val heldByConnection = isKeepAwakeHeld(opts, state)
                 if (opts.idleSleepMinutes <= 0 || state.isUserEngaged) return@withLock null
                 if (heldByConnection) {
