@@ -108,4 +108,12 @@ class SettingsRepositoryTest {
             assertTrue(reenabled.enableVpn)
             assertTrue(reenabled.enableSocks5)
         }
+
+    @Test
+    fun `idleSleepMinutes defaults to disabled`() =
+        runBlocking {
+            assertEquals(0, AppSettings().idleSleepMinutes)
+            val initial = withTimeout(5_000) { repo.settings.first() }
+            assertEquals(0, initial.idleSleepMinutes)
+        }
 }

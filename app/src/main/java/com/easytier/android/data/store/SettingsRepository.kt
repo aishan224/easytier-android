@@ -50,8 +50,8 @@ data class AppSettings(
     val serviceDesiredRunning: Boolean = false,
     val notificationPermissionPrompted: Boolean = false,
     val batteryOptimizationPrompted: Boolean = false,
-    // 空闲休眠：0 = 关闭；>0 表示无有效流量超过 N 分钟后自动暂停核心（默认 10 分钟，可限定生效时段）
-    val idleSleepMinutes: Int = 10,
+    // 空闲休眠：0 = 关闭（默认）；>0 表示无有效流量超过 N 分钟后自动暂停核心（可限定生效时段）
+    val idleSleepMinutes: Int = 0,
     val sleepScheduleEnabled: Boolean = false,
     val sleepScheduleStartMinutes: Int = 23 * 60, // 23:00
     val sleepScheduleEndMinutes: Int = 7 * 60, // 07:00
@@ -144,7 +144,7 @@ class SettingsRepository(
                     serviceDesiredRunning = p[Keys.SERVICE_DESIRED_RUNNING] ?: false,
                     notificationPermissionPrompted = p[Keys.NOTIFICATION_PERMISSION_PROMPTED] ?: false,
                     batteryOptimizationPrompted = p[Keys.BATTERY_OPTIMIZATION_PROMPTED] ?: false,
-                    idleSleepMinutes = (p[Keys.IDLE_SLEEP_MIN] ?: 10).coerceIn(0..240),
+                    idleSleepMinutes = (p[Keys.IDLE_SLEEP_MIN] ?: 0).coerceIn(0..240),
                     sleepScheduleEnabled = p[Keys.SLEEP_SCHEDULE_ENABLED] ?: false,
                     sleepScheduleStartMinutes = (p[Keys.SLEEP_SCHEDULE_START_MIN] ?: (23 * 60)).coerceIn(0 until 1440),
                     sleepScheduleEndMinutes = (p[Keys.SLEEP_SCHEDULE_END_MIN] ?: (7 * 60)).coerceIn(0 until 1440),

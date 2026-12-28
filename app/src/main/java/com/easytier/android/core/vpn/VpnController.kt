@@ -556,7 +556,7 @@ class VpnController internal constructor(
     private var keepAwakeReleasedAtMs = 0L
 
     private data class ScreenSleepOptions(
-        val idleSleepMinutes: Int = 10,
+        val idleSleepMinutes: Int = 0,
         val scheduleEnabled: Boolean = false,
         val scheduleStartMinutes: Int = 23 * 60,
         val scheduleEndMinutes: Int = 7 * 60,
