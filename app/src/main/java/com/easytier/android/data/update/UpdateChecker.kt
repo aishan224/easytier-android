@@ -2,6 +2,7 @@ package com.easytier.android.data.update
 
 import com.easytier.android.BuildConfig
 import com.easytier.android.data.store.AppSettings
+import com.easytier.android.data.store.SettingsRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -13,8 +14,9 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
-import java.util.Locale
+import java.net.URLDecoder
 import java.util.concurrent.TimeUnit
 
 /**
@@ -22,20 +24,33 @@ import java.util.concurrent.TimeUnit
  *
  * - 零额外依赖：复用已有的 kotlinx-serialization + java.net.HttpURLConnection。
  * - 自动检查在应用冷启动时静默运行，失败不上报。
+ * - 优先使用 GitHub API（可获取发布说明与 SHA-256 摘要）；当 API 受限（如代理出口 IP 触发 403/429 限流）
+ *   或请求异常时，自动回退至 `github.com` 发布页 302 重定向 + `expanded_assets` 解析。
  * - 更新源为本仓库的 GitHub 发布页：aishan224/easytier-android。
  */
-class UpdateChecker(
-    private val settingsRepository: com.easytier.android.data.store.SettingsRepository,
+class UpdateChecker internal constructor(
+    private val settingsRepository: SettingsRepository?,
+    private val currentVersionProvider: () -> String = {
+        BuildConfig.VERSION_NAME.removePrefix("v").removePrefix("V")
+    },
+    private val connectionFactory: (URL) -> HttpURLConnection = {
+        it.openConnection() as HttpURLConnection
+    },
 ) {
+    constructor(settingsRepository: SettingsRepository) : this(
+        settingsRepository = settingsRepository,
+    )
+
     /** 应用冷启动时调用：根据频率决定是否执行一次安静检查。 */
     suspend fun maybeAutoCheck() =
         withContext(Dispatchers.IO) {
-            val s: AppSettings = settingsRepository.settings.first()
+            val repo = settingsRepository ?: return@withContext
+            val s: AppSettings = repo.settings.first()
 
             // 覆盖安装不会清 DataStore，升级后旧的「待查看新版本」标记还在，会一直提示有新版本。
             // 这一步不依赖自动检查频率，且必须在下面的提前 return 之前做。
             if (s.pendingUpdateVersion.isNotBlank() && !isNewerVersion(s.pendingUpdateVersion, currentVersion())) {
-                settingsRepository.clearPendingUpdate()
+                repo.clearPendingUpdate()
             }
 
             val interval = s.updateCheckInterval
@@ -56,21 +71,21 @@ class UpdateChecker(
             val now = System.currentTimeMillis()
             when (result) {
                 is UpdateCheckResult.Newer -> {
-                    settingsRepository.recordUpdateCheck(
+                    repo.recordUpdateCheck(
                         checkedAt = now,
                         pendingUpdate = result.info,
                     )
                 }
 
                 is UpdateCheckResult.UpToDate -> {
-                    settingsRepository.recordUpdateCheck(
+                    repo.recordUpdateCheck(
                         checkedAt = now,
                         clearPending = true,
                     )
                 }
 
                 UpdateCheckResult.Error, UpdateCheckResult.Checking, UpdateCheckResult.Idle -> {
-                    settingsRepository.recordUpdateCheck(checkedAt = now)
+                    repo.recordUpdateCheck(checkedAt = now)
                 }
             }
         }
@@ -78,9 +93,21 @@ class UpdateChecker(
     /** 手动点击「检查更新」时调用。 */
     suspend fun checkNow(): UpdateCheckResult =
         withContext(Dispatchers.IO) {
+            val current = currentVersion()
+            val apiResult =
+                try {
+                    val response = fetchLatestReleaseJson()
+                    parseReleaseResponse(response, current)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    UpdateCheckResult.Error
+                }
+            if (apiResult != UpdateCheckResult.Error) {
+                return@withContext apiResult
+            }
             try {
-                val response = fetchLatestReleaseJson()
-                parseReleaseResponse(response, currentVersion())
+                fetchLatestReleaseViaWeb(current)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -92,15 +119,13 @@ class UpdateChecker(
         }
 
     /** 当前安装包的版本号，去掉可能的 v 前缀（正式包是干净 semver，本地构建带 describe 尾巴）。 */
-    private fun currentVersion(): String = BuildConfig.VERSION_NAME.removePrefix("v").removePrefix("V")
+    private fun currentVersion(): String = currentVersionProvider().removePrefix("v").removePrefix("V")
 
     private suspend fun fetchLatestReleaseJson(): String =
         withContext(Dispatchers.IO) {
             var conn: HttpURLConnection? = null
             try {
-                conn =
-                    URL("https://api.github.com/repos/$REPO/releases/latest")
-                        .openConnection() as HttpURLConnection
+                conn = connectionFactory(URL("https://api.github.com/repos/$REPO/releases/latest"))
                 conn.connectTimeout = 10_000
                 conn.readTimeout = 15_000
                 conn.setRequestProperty("Accept", "application/vnd.github+json")
@@ -115,6 +140,89 @@ class UpdateChecker(
                 conn?.disconnect()
             }
         }
+
+    private suspend fun fetchLatestReleaseViaWeb(currentVersion: String): UpdateCheckResult =
+        withContext(Dispatchers.IO) {
+            val latestUrl = URL("https://github.com/$REPO/releases/latest")
+            val releaseUrl = fetchLatestReleaseRedirectUrl(latestUrl) ?: return@withContext UpdateCheckResult.Error
+            if (!UpdateUrlValidator.isValidReleasePageUrl(releaseUrl)) {
+                return@withContext UpdateCheckResult.Error
+            }
+            val rawTag = extractReleaseTagFromUrl(releaseUrl) ?: return@withContext UpdateCheckResult.Error
+            val tag = decodeUrlPathSegment(rawTag) ?: return@withContext UpdateCheckResult.Error
+            val latest = tag.removePrefix("v").removePrefix("V")
+            if (!isNewerVersion(latest, currentVersion)) {
+                return@withContext UpdateCheckResult.UpToDate
+            }
+
+            val assets =
+                try {
+                    val expandedAssetsUrl = "https://github.com/$REPO/releases/expanded_assets/$rawTag"
+                    if (UpdateUrlValidator.isValidReleasePageUrl(expandedAssetsUrl)) {
+                        val html = fetchWebPageUtf8(URL(expandedAssetsUrl))
+                        parseExpandedAssetsHtml(html, rawTag)
+                    } else {
+                        emptyList()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            val apkAsset = selectApkAsset(assets)
+            val checksumAsset = apkAsset?.let { selectChecksumAsset(assets, it) }
+            UpdateCheckResult.Newer(
+                ReleaseInfo(
+                    version = latest,
+                    url = releaseUrl,
+                    notes = null,
+                    apkUrl = apkAsset?.browserDownloadUrl,
+                    apkSize = apkAsset?.size ?: 0L,
+                    apkSha256 = parseSha256Digest(apkAsset?.digest),
+                    apkChecksumUrl = checksumAsset?.browserDownloadUrl,
+                ),
+            )
+        }
+
+    private fun fetchLatestReleaseRedirectUrl(latestUrl: URL): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = connectionFactory(latestUrl)
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 15_000
+            conn.setRequestProperty("Accept", "text/html,application/xhtml+xml")
+            conn.setRequestProperty("User-Agent", "easytier-android")
+            val code = conn.responseCode
+            if (code !in REDIRECT_CODES) {
+                runCatching { conn.errorStream?.close() }
+                return null
+            }
+            val location = conn.getHeaderField("Location")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            URL(latestUrl, location).toString()
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun fetchWebPageUtf8(url: URL): String {
+        var conn: HttpURLConnection? = null
+        try {
+            conn = connectionFactory(url)
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 15_000
+            conn.setRequestProperty("Accept", "text/html,application/xhtml+xml")
+            conn.setRequestProperty("User-Agent", "easytier-android")
+            if (conn.responseCode !in 200..299) {
+                runCatching { conn.errorStream?.close() }
+                throw IOException("HTTP ${conn.responseCode}")
+            }
+            return conn.inputStream.use { readUtf8Limited(it, MAX_RESPONSE_BYTES) }
+        } finally {
+            conn?.disconnect()
+        }
+    }
 
     private fun readUtf8Limited(
         input: InputStream,
@@ -146,12 +254,70 @@ class UpdateChecker(
     internal companion object {
         const val REPO = "aishan224/easytier-android"
         const val MAX_RESPONSE_BYTES = 256 * 1024
+        val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
+        val GITHUB_ORIGIN_URL = URL("https://github.com/")
+        val HREF_REGEX = Regex("""href\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
         val json =
             Json {
                 ignoreUnknownKeys = true
                 isLenient = true
             }
     }
+}
+
+/** 从 GitHub Release 标签页 URL 提取原始 tag 段（保留 URL 编码以用于拼接 `expanded_assets`）。 */
+internal fun extractReleaseTagFromUrl(releaseUrl: String): String? {
+    if (!UpdateUrlValidator.isValidReleasePageUrl(releaseUrl)) return null
+    val rawPath = runCatching { URI(releaseUrl).rawPath }.getOrNull() ?: return null
+    val prefix = "/${UpdateChecker.REPO}/releases/tag/"
+    if (!rawPath.startsWith(prefix)) return null
+    val segment = rawPath.removePrefix(prefix).substringBefore('/').trim()
+    if (segment.isEmpty() || segment == "." || segment == "..") return null
+    return segment
+}
+
+/** 解码 URL 路径段，保留字面 `+` 号不被 `URLDecoder` 误转为空格。 */
+internal fun decodeUrlPathSegment(segment: String): String? =
+    runCatching {
+        URLDecoder.decode(segment.replace("+", "%2B"), Charsets.UTF_8.name())
+    }.getOrNull()?.takeIf { it.isNotBlank() && !it.contains('/') && !it.contains('\\') }
+
+/** 从 GitHub Release `expanded_assets` HTML 片段提取白名单内的发布附件链接。 */
+internal fun parseExpandedAssetsHtml(
+    html: String,
+    rawTag: String? = null,
+): List<GithubAsset> {
+    val expectedPrefix =
+        if (rawTag.isNullOrBlank()) {
+            "/${UpdateChecker.REPO}/releases/download/"
+        } else {
+            "/${UpdateChecker.REPO}/releases/download/$rawTag/"
+        }
+    val seen = LinkedHashSet<String>()
+    val assets = mutableListOf<GithubAsset>()
+    for (match in UpdateChecker.HREF_REGEX.findAll(html)) {
+        val rawHref = match.groupValues[1].trim().replace("&amp;", "&")
+        if (rawHref.isEmpty()) continue
+        val resolved =
+            runCatching {
+                URL(UpdateChecker.GITHUB_ORIGIN_URL, rawHref).toString()
+            }.getOrNull() ?: continue
+        if (!UpdateUrlValidator.isValidDownloadUrl(resolved)) continue
+        val rawPath = runCatching { URI(resolved).rawPath }.getOrNull() ?: continue
+        if (!rawPath.startsWith(expectedPrefix)) continue
+        val rawName = rawPath.substringAfterLast('/')
+        val name = decodeUrlPathSegment(rawName) ?: continue
+        if (!seen.add(resolved)) continue
+        assets.add(
+            GithubAsset(
+                name = name,
+                browserDownloadUrl = resolved,
+                size = 0L,
+                digest = null,
+            ),
+        )
+    }
+    return assets
 }
 
 /**

@@ -178,6 +178,149 @@ class UpdateSecurityTest {
         )
     }
 
+    @Test
+    fun `checkNow falls back to GitHub web release redirect and expanded_assets on API 403 rate limit`() =
+        runBlocking {
+            val apiUrl = "https://api.github.com/repos/aishan224/easytier-android/releases/latest"
+            val webLatestUrl = "https://github.com/aishan224/easytier-android/releases/latest"
+            val webTagUrl = "https://github.com/aishan224/easytier-android/releases/tag/v0.3.3"
+            val expandedAssetsUrl = "https://github.com/aishan224/easytier-android/releases/expanded_assets/v0.3.3"
+            val expandedHtml =
+                """
+                <ul>
+                  <li><a href="/aishan224/easytier-android/releases/download/v0.3.3/EasyTierAndroid-0.3.3-arm64-v8a.apk">apk</a></li>
+                  <li><a href="/aishan224/easytier-android/releases/download/v0.3.3/EasyTierAndroid-0.3.3-arm64-v8a.apk.sha256">sha</a></li>
+                  <li><a href="https://evil.example.com/aishan224/easytier-android/releases/download/v0.3.3/evil.apk">evil</a></li>
+                </ul>
+                """.trimIndent().toByteArray()
+
+            val checker =
+                UpdateChecker(
+                    settingsRepository = null,
+                    currentVersionProvider = { "0.3.2" },
+                    connectionFactory = { url ->
+                        when (url.toString()) {
+                            apiUrl -> {
+                                FakeHttpURLConnection(url = url, statusCode = 403)
+                            }
+
+                            webLatestUrl -> {
+                                FakeHttpURLConnection(
+                                    url = url,
+                                    statusCode = 302,
+                                    headers = mapOf("Location" to webTagUrl),
+                                )
+                            }
+
+                            expandedAssetsUrl -> {
+                                FakeHttpURLConnection(url = url, statusCode = 200, body = expandedHtml)
+                            }
+
+                            else -> {
+                                throw AssertionError("Unexpected URL: $url")
+                            }
+                        }
+                    },
+                )
+
+            val result = checker.checkNow() as UpdateCheckResult.Newer
+            assertEquals("0.3.3", result.info.version)
+            assertEquals(webTagUrl, result.info.url)
+            assertEquals(
+                "https://github.com/aishan224/easytier-android/releases/download/v0.3.3/EasyTierAndroid-0.3.3-arm64-v8a.apk",
+                result.info.apkUrl,
+            )
+            assertEquals(
+                "https://github.com/aishan224/easytier-android/releases/download/v0.3.3/EasyTierAndroid-0.3.3-arm64-v8a.apk.sha256",
+                result.info.apkChecksumUrl,
+            )
+            assertNull(result.info.apkSha256)
+        }
+
+    @Test
+    fun `checkNow web fallback returns UpToDate without fetching expanded_assets when version matches`() =
+        runBlocking {
+            val apiUrl = "https://api.github.com/repos/aishan224/easytier-android/releases/latest"
+            val webLatestUrl = "https://github.com/aishan224/easytier-android/releases/latest"
+            val webTagUrl = "https://github.com/aishan224/easytier-android/releases/tag/v0.3.2"
+
+            val checker =
+                UpdateChecker(
+                    settingsRepository = null,
+                    currentVersionProvider = { "0.3.2" },
+                    connectionFactory = { url ->
+                        when (url.toString()) {
+                            apiUrl -> {
+                                FakeHttpURLConnection(url = url, statusCode = 403)
+                            }
+
+                            webLatestUrl -> {
+                                FakeHttpURLConnection(
+                                    url = url,
+                                    statusCode = 302,
+                                    headers = mapOf("Location" to webTagUrl),
+                                )
+                            }
+
+                            else -> {
+                                throw AssertionError("Unexpected URL: $url")
+                            }
+                        }
+                    },
+                )
+
+            assertEquals(UpdateCheckResult.UpToDate, checker.checkNow())
+        }
+
+    @Test
+    fun `checkNow web fallback rejects untrusted redirect target`() =
+        runBlocking {
+            val apiUrl = "https://api.github.com/repos/aishan224/easytier-android/releases/latest"
+            val webLatestUrl = "https://github.com/aishan224/easytier-android/releases/latest"
+            val evilRedirect = "https://evil.example.com/aishan224/easytier-android/releases/tag/v9.9.9"
+
+            val checker =
+                UpdateChecker(
+                    settingsRepository = null,
+                    currentVersionProvider = { "0.3.2" },
+                    connectionFactory = { url ->
+                        when (url.toString()) {
+                            apiUrl -> {
+                                FakeHttpURLConnection(url = url, statusCode = 403)
+                            }
+
+                            webLatestUrl -> {
+                                FakeHttpURLConnection(
+                                    url = url,
+                                    statusCode = 302,
+                                    headers = mapOf("Location" to evilRedirect),
+                                )
+                            }
+
+                            else -> {
+                                throw AssertionError("Unexpected URL: $url")
+                            }
+                        }
+                    },
+                )
+
+            assertEquals(UpdateCheckResult.Error, checker.checkNow())
+        }
+
+    @Test
+    fun `parseExpandedAssetsHtml ignores untrusted links and other tags`() {
+        val html =
+            """
+            <a href="/aishan224/easytier-android/releases/download/v0.3.3/EasyTierAndroid-0.3.3-arm64-v8a.apk">ok</a>
+            <a href="/aishan224/easytier-android/releases/download/v0.3.2/EasyTierAndroid-0.3.2-arm64-v8a.apk">old</a>
+            <a href="http://github.com/aishan224/easytier-android/releases/download/v0.3.3/cleartext.apk">http</a>
+            <a href="/other/repo/releases/download/v0.3.3/other.apk">other</a>
+            """.trimIndent()
+        val assets = parseExpandedAssetsHtml(html, rawTag = "v0.3.3")
+        assertEquals(1, assets.size)
+        assertEquals("EasyTierAndroid-0.3.3-arm64-v8a.apk", assets.single().name)
+    }
+
     // --- SHA-256 Parsing Tests ---
 
     @Test
