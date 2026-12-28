@@ -260,8 +260,7 @@ class SettingsRepository(
     suspend fun setKeepAwakeOnWirelessDebugging(enabled: Boolean) =
         context.settingsDataStore.edit { it[Keys.KEEP_AWAKE_WIRELESS_DEBUGGING] = enabled }
 
-    suspend fun setReconnectOnWifiSwitch(enabled: Boolean) =
-        context.settingsDataStore.edit { it[Keys.RECONNECT_ON_WIFI_SWITCH] = enabled }
+    suspend fun setReconnectOnWifiSwitch(enabled: Boolean) = context.settingsDataStore.edit { it[Keys.RECONNECT_ON_WIFI_SWITCH] = enabled }
 
     suspend fun setSocks5(
         enabled: Boolean,
