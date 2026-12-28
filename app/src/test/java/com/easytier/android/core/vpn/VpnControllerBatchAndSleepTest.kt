@@ -2540,9 +2540,16 @@ class VpnControllerBatchAndSleepTest {
     @Test
     fun `switching to validated Wi-Fi smoothly restarts running instances when enabled and skips when disabled`() =
         runBlocking {
-            val engine = EasyTierEngine(nativeBridge = FakeNativeBridge(), ioDispatcher = Dispatchers.IO)
-            val net = makeNetwork("mesh-wifi", enabled = true)
-            val networks = listOf(net)
+            val bridge = CountingNativeBridge()
+            val elapsedMs = AtomicLong(10_000L)
+            val engine =
+                EasyTierEngine(
+                    appContext = null,
+                    nativeBridge = bridge,
+                    ioDispatcher = Dispatchers.IO,
+                    clockMs = { elapsedMs.get() },
+                )
+            val networks = listOf(network("mesh-wifi"))
             val settingsSource =
                 FakeSettingsSource(
                     AppSettings(
@@ -2552,8 +2559,7 @@ class VpnControllerBatchAndSleepTest {
                     ),
                 )
             val networksSource = FakeNetworksSource(networks)
-            val elapsedMs = AtomicLong(10_000L)
-            val platform = FakePlatformBridge(elapsedRealtimeProvider = { elapsedMs.get() })
+            val platform = FakePlatformBridge(elapsedMs = elapsedMs)
             val connectivity = FakeConnectivityMonitor()
             val stopBatchCalls = AtomicInteger(0)
             val startBatchCalls = AtomicInteger(0)
