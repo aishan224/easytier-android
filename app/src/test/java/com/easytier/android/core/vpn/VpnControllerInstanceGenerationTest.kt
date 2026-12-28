@@ -89,11 +89,17 @@ class VpnControllerInstanceGenerationTest {
     private class RecordingPlatformBridge : VpnPlatformBridge {
         val tunSpecs = CopyOnWriteArrayList<TunSpec>()
         val stopTunCalls = AtomicInteger(0)
+        val fgStopCalls = AtomicInteger(0)
+        val errorLogs = CopyOnWriteArrayList<String>()
         val elapsedMs = AtomicLong(1_000L)
+
+        @Volatile
+        var failNextStartVpnTun: Throwable? = null
 
         override fun prepareVpn(): Intent? = null
 
         override fun startVpnTun(spec: TunSpec) {
+            failNextStartVpnTun?.let { throw it }
             tunSpecs.add(spec)
         }
 
@@ -103,7 +109,9 @@ class VpnControllerInstanceGenerationTest {
 
         override fun startForegroundService(text: String) = Unit
 
-        override fun stopForegroundService() = Unit
+        override fun stopForegroundService() {
+            fgStopCalls.incrementAndGet()
+        }
 
         override fun showToast(message: String) = Unit
 
@@ -143,7 +151,9 @@ class VpnControllerInstanceGenerationTest {
             tag: String,
             msg: String,
             throwable: Throwable?,
-        ) = Unit
+        ) {
+            errorLogs.add(msg)
+        }
     }
 
     private class RunningInfoNativeBridge(
@@ -299,4 +309,70 @@ class VpnControllerInstanceGenerationTest {
         assertTrue(snapshot.matches(config, info, instanceGeneration = 1L))
         assertFalse(snapshot.matches(config, info, instanceGeneration = 2L))
     }
+
+    @Test
+    fun `failed background startVpnTun preserves foreground service logs error and recovers onAppForeground`() =
+        runBlocking {
+            val baseNet =
+                SavedNetwork(
+                    id = "mesh",
+                    config =
+                        NetworkConfig(
+                            networkName = "mesh",
+                            networkingMethod = NetworkingMethod.Standalone,
+                            listenerUrls = listOf("tcp://0.0.0.0:11010"),
+                        ),
+                    enabled = true,
+                )
+            val engine =
+                EasyTierEngine(
+                    appContext = null,
+                    nativeBridge = RunningInfoNativeBridge("mesh"),
+                    ioDispatcher = Dispatchers.IO,
+                )
+            val settingsSource =
+                FakeSettingsSource(
+                    AppSettings(
+                        enableVpn = true,
+                        idleSleepMinutes = 0,
+                    ),
+                )
+            val networksSource = FakeNetworksSource(listOf(baseNet))
+            val platform =
+                RecordingPlatformBridge().apply {
+                    failNextStartVpnTun = IllegalStateException("ForegroundServiceStartNotAllowed")
+                }
+            val controller =
+                VpnController(
+                    engine = engine,
+                    settingsSource = settingsSource,
+                    networksSource = networksSource,
+                    platform = platform,
+                    connectivityMonitorFactory = { _, _ -> FakeConnectivityMonitor() },
+                    screenSleepMonitorFactory = { _ -> FakeScreenSleepMonitor() },
+                    dispatcher = Dispatchers.IO,
+                    globalNetReloadDebounceMs = 30L,
+                    selfPackageName = "com.easytier.android.native",
+                )
+            try {
+                assertTrue(controller.startServiceWithNetworksAndAwait(listOf(baseNet)).isSuccess)
+                awaitCondition { platform.errorLogs.isNotEmpty() }
+
+                assertFalse("Failed startVpnTun must roll back establishedTunSpecs", controller.isTunEstablished())
+                assertEquals("Foreground keepalive must remain active when startVpnTun fails", 0, platform.fgStopCalls.get())
+                assertTrue(platform.tunSpecs.isEmpty())
+
+                // App returns to foreground where FGS start is permitted -> automatically reconciles missing TUN.
+                platform.failNextStartVpnTun = null
+                controller.onAppForeground()
+                awaitCondition {
+                    controller.isTunEstablished() &&
+                        platform.tunSpecs.size == 1 &&
+                        platform.fgStopCalls.get() >= 1
+                }
+            } finally {
+                controller.shutdown()
+                engine.shutdown()
+            }
+        }
 }

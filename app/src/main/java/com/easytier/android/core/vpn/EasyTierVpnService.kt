@@ -811,8 +811,9 @@ class EasyTierVpnService : VpnService() {
                     .putExtra(EXTRA_INSTANCE_GENERATION, instanceGeneration)
                     .putStringArrayListExtra(EXTRA_SPLIT_TUNNEL_APPS, ArrayList(splitTunnelApps))
                     .putStringArrayListExtra(EXTRA_PROXY_CIDRS, ArrayList(proxyCidrs))
-            startGate.startForegroundService(context, intent) {
-                Log.e(TAG, "启动 EasyTierVpnService 失败: ${it.message}", it)
+            startGate.startForegroundService(context, intent) { err ->
+                Log.e(TAG, "启动 EasyTierVpnService 失败: ${err.message}", err)
+                throw err
             }
         }
 

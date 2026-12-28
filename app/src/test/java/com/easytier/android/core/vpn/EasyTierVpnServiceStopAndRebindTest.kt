@@ -1,6 +1,8 @@
 package com.easytier.android.core.vpn
 
 import android.app.Service
+import android.content.ComponentName
+import android.content.ContextWrapper
 import android.content.Intent
 import android.os.ParcelFileDescriptor
 import com.easytier.android.data.store.SplitTunnelMode
@@ -150,4 +152,31 @@ class EasyTierVpnServiceStopAndRebindTest {
                 tmp.delete()
             }
         }
+
+    @Test
+    fun `start rethrows foreground start failure and clears pending startGate`() {
+        val service = Robolectric.buildService(EasyTierVpnService::class.java).create().get()
+        val failingContext =
+            object : ContextWrapper(service) {
+                override fun startForegroundService(service: Intent): ComponentName? {
+                    throw IllegalStateException("background FGS start blocked")
+                }
+            }
+        try {
+            var caught: Throwable? = null
+            try {
+                EasyTierVpnService.start(failingContext, sampleSpec(instanceGeneration = 1L))
+            } catch (err: IllegalStateException) {
+                caught = err
+            }
+            assertNotNull("EasyTierVpnService.start must rethrow FGS launch failure", caught)
+
+            // startGate must be cleared so subsequent stopTun stops immediately rather than deferring.
+            ReflectionHelpers.setField(service, "stopped", false)
+            EasyTierVpnService.stopTun(service)
+            assertTrue(Shadows.shadowOf(service).isStoppedBySelf)
+        } finally {
+            service.onDestroy()
+        }
+    }
 }

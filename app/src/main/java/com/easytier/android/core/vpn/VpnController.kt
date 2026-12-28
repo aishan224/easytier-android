@@ -625,6 +625,20 @@ class VpnController internal constructor(
                     if (refreshed.isUserEngaged) {
                         cancelIdleSleepAlarm()
                     }
+                    val hasMissingTun =
+                        vpnEnabled &&
+                            runningConfigs.any { (name, cfg) ->
+                                cfg.noTun != true && !establishedTunSpecs.containsKey(name)
+                            }
+                    if (hasMissingTun) {
+                        startMutex.withLock {
+                            if (_serviceRunning.value && !_isSleeping.value && vpnEnabled) {
+                                engine.states.value.forEach { (name, state) ->
+                                    (state as? InstanceState.Running)?.info?.let { reconcileTunLocked(name, it) }
+                                }
+                            }
+                        }
+                    }
                     connectivityMonitor.triggerDiscoveryBurst()
                 }
             }
@@ -1038,6 +1052,7 @@ class VpnController internal constructor(
             platform.stopForegroundService()
         }.onFailure { err ->
             establishedTunSpecs.remove(name)
+            lastTunPlanInputs.remove(name)
             platform.logE(TAG, "VPN 服务启动失败", err)
             emitServiceError(
                 platform.getString(
