@@ -1570,6 +1570,7 @@ internal fun PeerRow(
     val copyIpLabel = stringResource(R.string.common_copy_ip)
     val routeTypeLabel =
         when {
+            peer.isPublicServer && proto != null -> stringResource(R.string.status_cost_public_server_proto, proto)
             peer.isPublicServer -> stringResource(R.string.method_public_server)
             isDirect && proto != null -> stringResource(R.string.status_cost_p2p_proto, proto)
             isDirect -> stringResource(R.string.status_cost_p2p)

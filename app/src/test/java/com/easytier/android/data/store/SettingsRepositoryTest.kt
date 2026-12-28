@@ -116,4 +116,20 @@ class SettingsRepositoryTest {
             val initial = withTimeout(5_000) { repo.settings.first() }
             assertEquals(0, initial.idleSleepMinutes)
         }
+
+    @Test
+    fun `reconnectOnWifiSwitch defaults to enabled and persists updates`() =
+        runBlocking {
+            assertTrue(AppSettings().reconnectOnWifiSwitch)
+            val initial = withTimeout(5_000) { repo.settings.first() }
+            assertTrue(initial.reconnectOnWifiSwitch)
+
+            repo.setReconnectOnWifiSwitch(false)
+            val disabled = withTimeout(5_000) { repo.settings.first { !it.reconnectOnWifiSwitch } }
+            assertFalse(disabled.reconnectOnWifiSwitch)
+
+            repo.setReconnectOnWifiSwitch(true)
+            val reenabled = withTimeout(5_000) { repo.settings.first { it.reconnectOnWifiSwitch } }
+            assertTrue(reenabled.reconnectOnWifiSwitch)
+        }
 }

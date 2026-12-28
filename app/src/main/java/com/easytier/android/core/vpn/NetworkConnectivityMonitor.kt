@@ -11,9 +11,13 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -33,7 +37,10 @@ import java.net.Inet6Address
  */
 internal interface ConnectivityMonitorPort {
     val hasPhysicalNetwork: StateFlow<Boolean>
+    val wifiSwitchEvents: Flow<Unit> get() = emptyFlow()
     val isMonitoring: Boolean get() = false
+
+    fun isActiveWifiValidated(): Boolean = false
 
     fun querySnapshot(): NetworkConnectivityMonitor.ConnectivitySnapshot
 
@@ -56,6 +63,7 @@ internal class NetworkConnectivityMonitor internal constructor(
     private val scope: CoroutineScope,
     private val onPhysicalNetworkChanged: () -> Unit,
     private val bridge: SystemBridge,
+    private val wifiSwitchStableDelayMs: Long = WIFI_SWITCH_STABLE_DELAY_MS,
 ) : ConnectivityMonitorPort {
     constructor(
         context: Context,
@@ -65,6 +73,7 @@ internal class NetworkConnectivityMonitor internal constructor(
         scope = scope,
         onPhysicalNetworkChanged = onPhysicalNetworkChanged,
         bridge = AndroidSystemBridge(context.applicationContext),
+        wifiSwitchStableDelayMs = WIFI_SWITCH_STABLE_DELAY_MS,
     )
 
     internal interface MulticastLockHandle {
@@ -199,8 +208,11 @@ internal class NetworkConnectivityMonitor internal constructor(
 
     private var activeDefaultNetwork: ActiveDefaultNetwork? = null
     private var hasObservedDefaultNetworkState = false
+    private var pendingWifiSwitchFromNonWifi = false
     private val _hasPhysicalNetwork = MutableStateFlow(true)
     override val hasPhysicalNetwork: StateFlow<Boolean> = _hasPhysicalNetwork.asStateFlow()
+    private val _wifiSwitchEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    override val wifiSwitchEvents: Flow<Unit> = _wifiSwitchEvents.asSharedFlow()
 
     @Volatile
     private var monitoring = false
@@ -209,6 +221,7 @@ internal class NetworkConnectivityMonitor internal constructor(
         get() = monitoring
 
     private var debounceJob: Job? = null
+    private var wifiSwitchJob: Job? = null
     private var multicastBurstJob: Job? = null
     private var multicastBurstActive = false
     private var multicastBurstGeneration = 0L
@@ -289,6 +302,8 @@ internal class NetworkConnectivityMonitor internal constructor(
                 if (prev?.key == network) {
                     activeDefaultNetwork = null
                     hasObservedDefaultNetworkState = true
+                    wifiSwitchJob?.cancel()
+                    wifiSwitchJob = null
                     true
                 } else {
                     false
@@ -354,6 +369,7 @@ internal class NetworkConnectivityMonitor internal constructor(
                     triggerMulticastBurst = isWifi && (wifiChanged || becameValidated)
                     shouldReleaseMulticast = wifiChanged && !isWifi
                 }
+                updateWifiSwitchTrackingLocked(isWifi = isWifi, isValidated = isValidated)
             }
         }
 
@@ -391,6 +407,11 @@ internal class NetworkConnectivityMonitor internal constructor(
         syncPhysicalNetworkFlag()
     }
 
+    override fun isActiveWifiValidated(): Boolean =
+        synchronized(lockGuard) {
+            monitoring && activeDefaultNetwork?.let { it.isWifi && it.isValidated } == true
+        }
+
     /** 查询当前物理网络与互联网连通性快照（即使未开启监听也可调用）。 */
     override fun querySnapshot(): ConnectivitySnapshot {
         val tracked =
@@ -425,6 +446,9 @@ internal class NetworkConnectivityMonitor internal constructor(
                     monitoring = true
                     activeDefaultNetwork = null
                     hasObservedDefaultNetworkState = false
+                    pendingWifiSwitchFromNonWifi = false
+                    wifiSwitchJob?.cancel()
+                    wifiSwitchJob = null
                     true
                 }
             }
@@ -450,10 +474,13 @@ internal class NetworkConnectivityMonitor internal constructor(
                     multicastBurstGeneration++
                     debounceJob?.cancel()
                     debounceJob = null
+                    wifiSwitchJob?.cancel()
+                    wifiSwitchJob = null
                     multicastBurstJob?.cancel()
                     multicastBurstJob = null
                     activeDefaultNetwork = null
                     hasObservedDefaultNetworkState = false
+                    pendingWifiSwitchFromNonWifi = false
                     true
                 }
             }
@@ -524,6 +551,45 @@ internal class NetworkConnectivityMonitor internal constructor(
         if (shouldSync) {
             syncMulticastLockState()
         }
+    }
+
+    private fun updateWifiSwitchTrackingLocked(
+        isWifi: Boolean,
+        isValidated: Boolean,
+    ) {
+        if (!isWifi) {
+            pendingWifiSwitchFromNonWifi = true
+            wifiSwitchJob?.cancel()
+            wifiSwitchJob = null
+            return
+        }
+        if (!isValidated) {
+            wifiSwitchJob?.cancel()
+            wifiSwitchJob = null
+            return
+        }
+        if (!pendingWifiSwitchFromNonWifi || wifiSwitchJob?.isActive == true) {
+            return
+        }
+        wifiSwitchJob =
+            scope.launch {
+                delay(wifiSwitchStableDelayMs)
+                val shouldEmit =
+                    synchronized(lockGuard) {
+                        val stillValidatedWifi =
+                            monitoring &&
+                                pendingWifiSwitchFromNonWifi &&
+                                activeDefaultNetwork?.let { it.isWifi && it.isValidated } == true
+                        if (stillValidatedWifi) {
+                            pendingWifiSwitchFromNonWifi = false
+                            wifiSwitchJob = null
+                        }
+                        stillValidatedWifi
+                    }
+                if (shouldEmit) {
+                    _wifiSwitchEvents.tryEmit(Unit)
+                }
+            }
     }
 
     private fun scheduleNotify(triggerMulticastBurst: Boolean) {
@@ -598,6 +664,7 @@ internal class NetworkConnectivityMonitor internal constructor(
     companion object {
         private const val TAG = "NetConnMonitor"
         internal const val HANDOFF_DEBOUNCE_MS = 350L
+        internal const val WIFI_SWITCH_STABLE_DELAY_MS = 2_500L
         private const val DISCOVERY_BURST_MS = 15_000L
 
         internal fun isPhysicalDefaultCapabilities(caps: NetworkCapabilities): Boolean =

@@ -19,6 +19,7 @@ import com.easytier.android.data.model.PeerRoutePair
 import com.easytier.android.data.model.Route
 import com.easytier.android.data.model.SavedNetwork
 import com.easytier.android.data.model.TunnelInfo
+import com.easytier.android.data.model.UrlValue
 import com.easytier.android.data.model.peerRoutePairs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -744,4 +745,89 @@ class StatusProjectionTest {
                 Dispatchers.resetMain()
             }
         }
+
+    @Test
+    fun `TunnelInfo protoLabel appends 6 for IPv6 tunnels and keeps IPv4 or IPv4-mapped labels unchanged`() {
+        assertEquals(
+            "tcp6",
+            TunnelInfo(
+                tunnelType = "tcp",
+                remoteAddr = UrlValue("tcp://[2409:8a55:1234::1]:11010"),
+            ).protoLabel,
+        )
+        assertEquals(
+            "udp6",
+            TunnelInfo(
+                tunnelType = "udp",
+                remoteAddr = UrlValue("udp://[240e:1234::abcd]:11010"),
+            ).protoLabel,
+        )
+        assertEquals(
+            "wg6",
+            TunnelInfo(
+                tunnelType = "wg",
+                remoteAddr = UrlValue("wg://[fe80::1]:11011"),
+            ).protoLabel,
+        )
+        assertEquals(
+            "tcp",
+            TunnelInfo(
+                tunnelType = "tcp",
+                localAddr = UrlValue("tcp://[::]:11010"),
+                remoteAddr = UrlValue("tcp://1.2.3.4:11010"),
+            ).protoLabel,
+        )
+        assertEquals(
+            "tcp",
+            TunnelInfo(
+                tunnelType = "tcp",
+                remoteAddr = UrlValue("tcp://[::ffff:192.0.2.1]:11010"),
+            ).protoLabel,
+        )
+        assertEquals(
+            "tcp6",
+            TunnelInfo(
+                tunnelType = "tcp",
+                localAddr = UrlValue("tcp://[2409::2]:54321"),
+                remoteAddr = UrlValue("tcp://example.com:11010"),
+            ).protoLabel,
+        )
+        assertEquals(
+            "tcp6",
+            TunnelInfo(
+                tunnelType = "tcp6",
+                remoteAddr = UrlValue("tcp://[2409::1]:11010"),
+            ).protoLabel,
+        )
+        assertEquals(
+            "udp",
+            TunnelInfo(tunnelType = "udp").protoLabel,
+        )
+
+        val ipv6Info =
+            NetworkInstanceRunningInfo(
+                routes = listOf(makeRoute(peerId = 7L, hostname = "v6-node")),
+                peers =
+                    listOf(
+                        PeerInfo(
+                            peerId = 7L,
+                            conns =
+                                listOf(
+                                    PeerConnInfo(
+                                        connId = "c7",
+                                        tunnel =
+                                            TunnelInfo(
+                                                tunnelType = "tcp",
+                                                remoteAddr = UrlValue("tcp://[2409::7]:11010"),
+                                            ),
+                                    ),
+                                ),
+                        ),
+                    ),
+                running = true,
+            )
+        val projected = projectStatusUiState(mapOf("mesh" to InstanceState.Running(ipv6Info)))
+        assertEquals("tcp6", projected.peers.single().protoLabel)
+        assertEquals(listOf("v6-node"), filterPeers(projected.peers, "tcp6", PeerFilterType.ALL).map { it.hostname })
+    }
 }

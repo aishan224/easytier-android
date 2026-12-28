@@ -57,6 +57,7 @@ data class AppSettings(
     val sleepScheduleEndMinutes: Int = 7 * 60, // 07:00
     val keepAwakeWhileCharging: Boolean = true,
     val keepAwakeOnWirelessDebugging: Boolean = true,
+    val reconnectOnWifiSwitch: Boolean = true,
     val enableSocks5: Boolean = false,
     val socks5Port: Int = 1080,
     // Magic DNS 转发普通域名查询的上游服务器，支持 udp:// tcp:// tls://(DoT) https://(DoH)。
@@ -109,6 +110,7 @@ class SettingsRepository(
         val SLEEP_SCHEDULE_END_MIN = intPreferencesKey("sleep_schedule_end_minutes")
         val KEEP_AWAKE_CHARGING = booleanPreferencesKey("keep_awake_while_charging")
         val KEEP_AWAKE_WIRELESS_DEBUGGING = booleanPreferencesKey("keep_awake_on_wireless_debugging")
+        val RECONNECT_ON_WIFI_SWITCH = booleanPreferencesKey("reconnect_on_wifi_switch")
         val SOCKS5_ENABLED = booleanPreferencesKey("enable_socks5")
         val SOCKS5_PORT = intPreferencesKey("socks5_port")
 
@@ -150,6 +152,7 @@ class SettingsRepository(
                     sleepScheduleEndMinutes = (p[Keys.SLEEP_SCHEDULE_END_MIN] ?: (7 * 60)).coerceIn(0 until 1440),
                     keepAwakeWhileCharging = p[Keys.KEEP_AWAKE_CHARGING] ?: true,
                     keepAwakeOnWirelessDebugging = p[Keys.KEEP_AWAKE_WIRELESS_DEBUGGING] ?: true,
+                    reconnectOnWifiSwitch = p[Keys.RECONNECT_ON_WIFI_SWITCH] ?: true,
                     enableSocks5 = p[Keys.SOCKS5_ENABLED] ?: false,
                     socks5Port = p[Keys.SOCKS5_PORT] ?: 1080,
                     // 键缺失 = 用默认双 DoT 上游；键存在但为空串 = 用户显式清空，用核心内置回退
@@ -256,6 +259,9 @@ class SettingsRepository(
 
     suspend fun setKeepAwakeOnWirelessDebugging(enabled: Boolean) =
         context.settingsDataStore.edit { it[Keys.KEEP_AWAKE_WIRELESS_DEBUGGING] = enabled }
+
+    suspend fun setReconnectOnWifiSwitch(enabled: Boolean) =
+        context.settingsDataStore.edit { it[Keys.RECONNECT_ON_WIFI_SWITCH] = enabled }
 
     suspend fun setSocks5(
         enabled: Boolean,

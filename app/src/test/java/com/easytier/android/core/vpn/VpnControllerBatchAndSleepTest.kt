@@ -17,8 +17,10 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -60,10 +62,23 @@ class VpnControllerBatchAndSleepTest {
     private class FakeConnectivityMonitor : ConnectivityMonitorPort {
         private val _hasPhysicalNetwork = MutableStateFlow(true)
         override val hasPhysicalNetwork: StateFlow<Boolean> = _hasPhysicalNetwork.asStateFlow()
+        private val _wifiSwitchEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+        override val wifiSwitchEvents: Flow<Unit> = _wifiSwitchEvents.asSharedFlow()
+
+        @Volatile
+        var wifiValidated: Boolean = false
+
         val discoveryBurstCalls = AtomicInteger(0)
         val cancelDiscoveryBurstCalls = AtomicInteger(0)
         val startCalls = AtomicInteger(0)
         val stopCalls = AtomicInteger(0)
+
+        override fun isActiveWifiValidated(): Boolean = wifiValidated
+
+        fun emitWifiSwitch(validated: Boolean = true) {
+            wifiValidated = validated
+            _wifiSwitchEvents.tryEmit(Unit)
+        }
 
         override fun querySnapshot(): NetworkConnectivityMonitor.ConnectivitySnapshot =
             NetworkConnectivityMonitor.ConnectivitySnapshot(
@@ -2516,6 +2531,69 @@ class VpnControllerBatchAndSleepTest {
                 elapsedMs.addAndGet(120_000L)
                 controller.enterSleep()
                 assertFalse(controller.isSleeping.value)
+            } finally {
+                controller.shutdown()
+                engine.shutdown()
+            }
+        }
+
+    @Test
+    fun `switching to validated Wi-Fi smoothly restarts running instances when enabled and skips when disabled`() =
+        runBlocking {
+            val engine = EasyTierEngine(nativeBridge = FakeNativeBridge(), ioDispatcher = Dispatchers.IO)
+            val net = makeNetwork("mesh-wifi", enabled = true)
+            val networks = listOf(net)
+            val settingsSource =
+                FakeSettingsSource(
+                    AppSettings(
+                        enableVpn = true,
+                        idleSleepMinutes = 0,
+                        reconnectOnWifiSwitch = true,
+                    ),
+                )
+            val networksSource = FakeNetworksSource(networks)
+            val elapsedMs = AtomicLong(10_000L)
+            val platform = FakePlatformBridge(elapsedRealtimeProvider = { elapsedMs.get() })
+            val connectivity = FakeConnectivityMonitor()
+            val stopBatchCalls = AtomicInteger(0)
+            val startBatchCalls = AtomicInteger(0)
+            val controller =
+                VpnController(
+                    engine = engine,
+                    settingsSource = settingsSource,
+                    networksSource = networksSource,
+                    platform = platform,
+                    connectivityMonitorFactory = { _, _ -> connectivity },
+                    screenSleepMonitorFactory = { FakeScreenSleepMonitor(initialInteractive = true) },
+                    dispatcher = Dispatchers.IO,
+                    wifiSwitchReconnectCooldownMs = 1_000L,
+                    startEngineBatch = { entries ->
+                        startBatchCalls.incrementAndGet()
+                        engine.startBatch(entries)
+                    },
+                    stopManyEngineInstances = { names ->
+                        stopBatchCalls.incrementAndGet()
+                        engine.stopMany(names)
+                    },
+                )
+            try {
+                delay(50L)
+                assertTrue(controller.startServiceWithNetworksAndAwait(networks).isSuccess)
+                assertEquals(1, startBatchCalls.get())
+                assertEquals(0, stopBatchCalls.get())
+
+                // Cellular -> validated Wi-Fi rebuilds running instance once
+                connectivity.emitWifiSwitch(validated = true)
+                awaitCondition { startBatchCalls.get() == 2 && stopBatchCalls.get() == 1 }
+
+                // Disabled setting skips restart on Wi-Fi switch
+                settingsSource.state.value = settingsSource.state.value.copy(reconnectOnWifiSwitch = false)
+                delay(50L)
+                elapsedMs.addAndGet(5_000L)
+                connectivity.emitWifiSwitch(validated = true)
+                delay(150L)
+                assertEquals(2, startBatchCalls.get())
+                assertEquals(1, stopBatchCalls.get())
             } finally {
                 controller.shutdown()
                 engine.shutdown()

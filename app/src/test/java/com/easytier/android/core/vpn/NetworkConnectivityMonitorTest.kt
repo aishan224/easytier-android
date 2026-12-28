@@ -20,6 +20,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -1515,4 +1516,101 @@ class NetworkConnectivityMonitorTest {
             executor.shutdownNow()
         }
     }
+
+    @Test
+    fun `switching from cellular to validated Wi-Fi emits wifiSwitchEvents after stability delay`() =
+        runTest {
+            val bridge = RecordingBridge()
+            val monitor =
+                NetworkConnectivityMonitor(
+                    scope = backgroundScope,
+                    onPhysicalNetworkChanged = {},
+                    bridge = bridge,
+                )
+            val events = AtomicInteger(0)
+            val collectJob = backgroundScope.launch { monitor.wifiSwitchEvents.collect { events.incrementAndGet() } }
+            runCurrent()
+
+            monitor.start()
+            // Start on cellular (5G)
+            monitor.handleCapabilitiesChanged(key = "cell-1", isWifi = false, isValidated = true)
+            runCurrent()
+            assertFalse(monitor.isActiveWifiValidated())
+            assertEquals(0, events.get())
+
+            // Connect to Wi-Fi before validation -> must not schedule reconnect yet
+            monitor.handleCapabilitiesChanged(key = "wifi-1", isWifi = true, isValidated = false)
+            advanceTimeBy(NetworkConnectivityMonitor.WIFI_SWITCH_STABLE_DELAY_MS + 1_000L)
+            runCurrent()
+            assertEquals(0, events.get())
+
+            // Wi-Fi becomes validated -> wait full stability window
+            monitor.handleCapabilitiesChanged(key = "wifi-1", isWifi = true, isValidated = true)
+            assertTrue(monitor.isActiveWifiValidated())
+            advanceTimeBy(NetworkConnectivityMonitor.WIFI_SWITCH_STABLE_DELAY_MS - 100L)
+            runCurrent()
+            assertEquals(0, events.get())
+
+            advanceTimeBy(100L)
+            runCurrent()
+            assertEquals(1, events.get())
+
+            // Unrelated capability update on the same Wi-Fi must not emit again
+            monitor.handleCapabilitiesChanged(key = "wifi-1", isWifi = true, isValidated = true)
+            advanceTimeBy(NetworkConnectivityMonitor.WIFI_SWITCH_STABLE_DELAY_MS + 500L)
+            runCurrent()
+            assertEquals(1, events.get())
+
+            collectJob.cancel()
+            monitor.stop()
+        }
+
+    @Test
+    fun `starting on validated Wi-Fi or flapping back to cellular before stability delay does not emit wifiSwitchEvents`() =
+        runTest {
+            val bridge = RecordingBridge()
+            val monitor =
+                NetworkConnectivityMonitor(
+                    scope = backgroundScope,
+                    onPhysicalNetworkChanged = {},
+                    bridge = bridge,
+                )
+            val events = AtomicInteger(0)
+            val collectJob = backgroundScope.launch { monitor.wifiSwitchEvents.collect { events.incrementAndGet() } }
+            runCurrent()
+
+            monitor.start()
+            // Starting directly on Wi-Fi must not emit
+            monitor.handleCapabilitiesChanged(key = "wifi-init", isWifi = true, isValidated = true)
+            advanceTimeBy(NetworkConnectivityMonitor.WIFI_SWITCH_STABLE_DELAY_MS + 500L)
+            runCurrent()
+            assertEquals(0, events.get())
+
+            // Switch to cellular, briefly touch Wi-Fi, then fall back to cellular before stability delay
+            monitor.handleCapabilitiesChanged(key = "cell-1", isWifi = false, isValidated = true)
+            monitor.handleCapabilitiesChanged(key = "wifi-2", isWifi = true, isValidated = true)
+            advanceTimeBy(NetworkConnectivityMonitor.WIFI_SWITCH_STABLE_DELAY_MS / 2)
+            runCurrent()
+            monitor.handleCapabilitiesChanged(key = "cell-2", isWifi = false, isValidated = true)
+            advanceTimeBy(NetworkConnectivityMonitor.WIFI_SWITCH_STABLE_DELAY_MS + 500L)
+            runCurrent()
+            assertEquals(0, events.get())
+
+            // Brief Wi-Fi drop followed by stable Wi-Fi recovery still triggers once
+            monitor.handleCapabilitiesChanged(key = "wifi-3", isWifi = true, isValidated = true)
+            advanceTimeBy(500L)
+            runCurrent()
+            monitor.onNetworkLost("wifi-3")
+            advanceTimeBy(NetworkConnectivityMonitor.WIFI_SWITCH_STABLE_DELAY_MS + 500L)
+            runCurrent()
+            assertEquals(0, events.get())
+
+            monitor.handleCapabilitiesChanged(key = "wifi-4", isWifi = true, isValidated = true)
+            advanceTimeBy(NetworkConnectivityMonitor.WIFI_SWITCH_STABLE_DELAY_MS)
+            runCurrent()
+            assertEquals(1, events.get())
+
+            collectJob.cancel()
+            monitor.stop()
+        }
 }

@@ -112,6 +112,7 @@
     <string name="status_version">Version</string>
     <string name="status_listeners">Listeners</string>
     <string name="status_no_listeners">No public listeners</string>
+    <string name="status_cost_public_server_proto">Public Server · %1$s</string>
     <string name="status_cost_p2p_proto">P2P · %1$s</string>
     <string name="status_cost_p2p">P2P</string>
     <string name="status_cost_relay">Relay (%1$d)</string>
@@ -351,6 +352,8 @@
     <string name="settings_socks5_on_subtitle">Listening on 127.0.0.1:%1$d</string>
     <string name="settings_socks5_off_subtitle">Expose a local proxy for Clash and other clients</string>
     <string name="settings_socks5_port">SOCKS5 port</string>
+    <string name="settings_reconnect_on_wifi">Reconnect on Wi-Fi switch</string>
+    <string name="settings_reconnect_on_wifi_subtitle">Smoothly rebuild connections after switching from cellular to Wi-Fi to avoid lingering mobile data usage</string>
     <string name="settings_clash_help">Clash integration help</string>
     <string name="settings_clash_help_subtitle">Routing override, loop prevention &amp; keep-alive</string>
     <string name="settings_toml_io_subtitle">Back up or restore TOML configs</string>
@@ -442,6 +445,7 @@
     <string name="settings_keywords_socks5">socks socks5 proxy</string>
     <string name="settings_keywords_socks5_port">socks socks5 port 1080</string>
     <string name="settings_keywords_dns_upstream">dns dot doh magic upstream domain</string>
+    <string name="settings_keywords_reconnect_on_wifi">wifi 5g 4g cellular mobile reconnect switch network handoff</string>
     <string name="settings_keywords_clash_help">clash mihomo override routing loop</string>
     <string name="settings_keywords_toml_io">toml import export config backup restore</string>
     <string name="settings_keywords_auto_start">boot autostart startup</string>

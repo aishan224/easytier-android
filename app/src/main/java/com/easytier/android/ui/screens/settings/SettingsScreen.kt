@@ -186,6 +186,8 @@ class SettingsViewModel internal constructor(
 
     fun setKeepAwakeOnWirelessDebugging(enabled: Boolean) = launchIO { repo.setKeepAwakeOnWirelessDebugging(enabled) }
 
+    fun setReconnectOnWifiSwitch(enabled: Boolean) = launchIO { repo.setReconnectOnWifiSwitch(enabled) }
+
     fun setSocks5(
         enabled: Boolean,
         port: Int,
@@ -321,6 +323,7 @@ internal enum class AppSettingId {
     Socks5Toggle,
     Socks5Port,
     DnsUpstream,
+    ReconnectOnWifi,
     ClashHelp,
     TomlIo,
     AutoStart,
@@ -371,6 +374,12 @@ internal val APP_SETTINGS_META =
             AppSettingSection.Connection,
             R.string.settings_dns_upstream,
             R.string.settings_keywords_dns_upstream,
+        ),
+        AppSettingMeta(
+            AppSettingId.ReconnectOnWifi,
+            AppSettingSection.Connection,
+            R.string.settings_reconnect_on_wifi,
+            R.string.settings_keywords_reconnect_on_wifi,
         ),
         AppSettingMeta(
             AppSettingId.ClashHelp,
@@ -682,6 +691,7 @@ fun SettingsScreen(
             stringResource(R.string.settings_socks5_off_subtitle)
         }
     val clashSubtitle = stringResource(R.string.settings_clash_help_subtitle)
+    val reconnectOnWifiSubtitle = stringResource(R.string.settings_reconnect_on_wifi_subtitle)
     val tomlIoSubtitle = stringResource(R.string.settings_toml_io_subtitle)
     val bootSubtitle = stringResource(R.string.settings_start_on_boot_subtitle)
     val logsSubtitle = stringResource(R.string.settings_diagnostic_logs_subtitle)
@@ -722,6 +732,7 @@ fun SettingsScreen(
             splitTunnelSubtitle,
             socksSubtitle,
             dnsSummary,
+            reconnectOnWifiSubtitle,
             clashSubtitle,
             tomlIoSubtitle,
             bootSubtitle,
@@ -744,6 +755,7 @@ fun SettingsScreen(
                             AppSettingId.Socks5Toggle to socksSubtitle,
                             AppSettingId.Socks5Port to s.socks5Port.toString(),
                             AppSettingId.DnsUpstream to "$dnsSummary ${s.dnsServers.joinToString(" ")}",
+                            AppSettingId.ReconnectOnWifi to reconnectOnWifiSubtitle,
                             AppSettingId.ClashHelp to clashSubtitle,
                             AppSettingId.TomlIo to tomlIoSubtitle,
                             AppSettingId.AutoStart to bootSubtitle,
@@ -889,6 +901,16 @@ fun SettingsScreen(
                         icon = AppIcons.Dns,
                         onClick = onOpenDns,
                         trailing = { Chevron() },
+                    )
+                }
+
+                AppSettingId.ReconnectOnWifi -> {
+                    SwitchRow(
+                        title = stringResource(R.string.settings_reconnect_on_wifi),
+                        subtitle = reconnectOnWifiSubtitle,
+                        icon = AppIcons.Wifi,
+                        checked = s.reconnectOnWifiSwitch,
+                        onCheckedChange = { vm.setReconnectOnWifiSwitch(it) },
                     )
                 }
 
@@ -1065,6 +1087,7 @@ fun SettingsScreen(
                             RenderSettingRow(AppSettingId.Socks5Port)
                         }
                         RenderSettingRow(AppSettingId.DnsUpstream)
+                        RenderSettingRow(AppSettingId.ReconnectOnWifi)
                         RenderSettingRow(AppSettingId.ClashHelp)
                         RenderSettingRow(AppSettingId.TomlIo)
                     }

@@ -113,6 +113,7 @@
     <string name="status_version">版本</string>
     <string name="status_listeners">监听</string>
     <string name="status_no_listeners">无对外监听</string>
+    <string name="status_cost_public_server_proto">公共服务器 · %1$s</string>
     <string name="status_cost_p2p_proto">P2P · %1$s</string>
     <string name="status_cost_p2p">P2P</string>
     <string name="status_cost_relay">中转(%1$d)</string>
@@ -352,6 +353,8 @@
     <string name="settings_socks5_on_subtitle">本地监听 127.0.0.1:%1$d</string>
     <string name="settings_socks5_off_subtitle">为 Clash 等代理客户端提供本地入口</string>
     <string name="settings_socks5_port">SOCKS5 端口</string>
+    <string name="settings_reconnect_on_wifi">切回 Wi-Fi 自动重连</string>
+    <string name="settings_reconnect_on_wifi_subtitle">从移动数据切到 Wi-Fi 后平滑重建连接，避免旧连接继续走流量</string>
     <string name="settings_clash_help">Clash 对接帮助</string>
     <string name="settings_clash_help_subtitle">路由覆写、防回环与后台保活指南</string>
     <string name="settings_toml_io_subtitle">备份或恢复 TOML 配置</string>
@@ -443,6 +446,7 @@
     <string name="settings_keywords_socks5">socks socks5 proxy 代理</string>
     <string name="settings_keywords_socks5_port">socks socks5 port 端口 1080</string>
     <string name="settings_keywords_dns_upstream">dns dot doh magic 上游 域名</string>
+    <string name="settings_keywords_reconnect_on_wifi">wifi 5g 4g cellular mobile reconnect switch network 切网 重连 流量 移动数据</string>
     <string name="settings_keywords_clash_help">clash mihomo 覆写 override 分流 回环</string>
     <string name="settings_keywords_toml_io">toml import export config 导入 导出 配置 备份 恢复</string>
     <string name="settings_keywords_auto_start">boot autostart 开机 自启</string>

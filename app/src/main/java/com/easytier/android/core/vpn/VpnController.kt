@@ -260,6 +260,7 @@ class VpnController internal constructor(
     screenSleepMonitorFactory: ((ScreenSleepSnapshot) -> Unit) -> ScreenSleepMonitorPort,
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val globalNetReloadDebounceMs: Long = GLOBAL_NET_RELOAD_DEBOUNCE_MS,
+    private val wifiSwitchReconnectCooldownMs: Long = WIFI_SWITCH_RECONNECT_COOLDOWN_MS,
     private val selfPackageName: String? = null,
     private val startEngineInstance: suspend (SavedNetwork, String) -> Result<Unit> = { net, toml ->
         engine.start(net, toml)
@@ -580,6 +581,15 @@ class VpnController internal constructor(
     @Volatile
     private var vpnEnabled = true
 
+    /** 蜂窝切回已验证 Wi-Fi 时是否自动平滑重建实例，避免旧 TCP 连接继续粘在蜂窝网卡。 */
+    @Volatile
+    private var reconnectOnWifiSwitch = true
+
+    private var wifiSwitchReloadJob: Job? = null
+
+    @Volatile
+    private var lastWifiSwitchReloadAtMs: Long = 0L
+
     /** 物理网络切换感知与低功耗 Wi-Fi 组播脉冲调度。 */
     internal val connectivityMonitor: ConnectivityMonitorPort =
         connectivityMonitorFactory(
@@ -748,6 +758,11 @@ class VpnController internal constructor(
                     sleepOptions = opts
                     evaluateScreenSleepState()
                 }
+                reconnectOnWifiSwitch = settings.reconnectOnWifiSwitch
+                if (!reconnectOnWifiSwitch) {
+                    wifiSwitchReloadJob?.cancel()
+                    wifiSwitchReloadJob = null
+                }
                 // 全局 SOCKS5 / DNS 上游在服务运行中修改时防抖同步到运行实例，避免手工重启
                 val globalNet =
                     GlobalNetOptions(
@@ -792,6 +807,11 @@ class VpnController internal constructor(
                 ) {
                     evaluateScreenSleepState()
                 }
+            }
+        }
+        scope.launch {
+            connectivityMonitor.wifiSwitchEvents.collect {
+                onWifiSwitchStabilized()
             }
         }
         scope.launch {
@@ -1197,6 +1217,7 @@ class VpnController internal constructor(
         targetNetworks: List<SavedNetwork>,
         stopDeselected: Boolean,
         settings: AppSettings,
+        forceRestart: Boolean = false,
     ): Int {
         val deselectedNames =
             if (stopDeselected) {
@@ -1228,10 +1249,11 @@ class VpnController internal constructor(
             val engineRunning = engine.states.value[name] is InstanceState.Running
             val alreadyRunning = prevConfig != null && engineRunning
             val configChanged = prevConfig != null && prevConfig != finalConfig
-            if (engineRunning && (!alreadyRunning || configChanged)) {
+            val needsRestart = !alreadyRunning || configChanged || forceRestart
+            if (engineRunning && needsRestart) {
                 changedNames.add(name)
             }
-            if (!alreadyRunning || configChanged) {
+            if (needsRestart) {
                 entriesToStart.add(
                     PlannedNetworkStart(
                         network = network,
@@ -2149,7 +2171,54 @@ class VpnController internal constructor(
         }
     }
 
+    private fun onWifiSwitchStabilized() {
+        if (!_serviceRunning.value || _isSleeping.value || !reconnectOnWifiSwitch) return
+        if (runningNetworks.isEmpty()) return
+        val now = platform.currentElapsedRealtimeMs()
+        val last = lastWifiSwitchReloadAtMs
+        val remainingCooldownMs =
+            if (last > 0L && now >= last) {
+                (wifiSwitchReconnectCooldownMs - (now - last)).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+        wifiSwitchReloadJob?.cancel()
+        wifiSwitchReloadJob =
+            scope.launch {
+                if (remainingCooldownMs > 0L) {
+                    delay(remainingCooldownMs)
+                }
+                if (!_serviceRunning.value || _isSleeping.value || !reconnectOnWifiSwitch) return@launch
+                if (!connectivityMonitor.isActiveWifiValidated()) return@launch
+                startMutex.withLock {
+                    if (!_serviceRunning.value || _isSleeping.value || !reconnectOnWifiSwitch) return@withLock
+                    if (runningNetworks.isEmpty() || !connectivityMonitor.isActiveWifiValidated()) return@withLock
+                    val latestSettings = settingsSource.settings.first()
+                    if (!latestSettings.reconnectOnWifiSwitch) return@withLock
+                    val snapshot = runningNetworks.values.toList()
+                    lastWifiSwitchReloadAtMs = platform.currentElapsedRealtimeMs()
+                    platform.logI(TAG, "检测到从移动网络切回 Wi-Fi，平滑重建核心实例以切换连接链路")
+                    val startedCount =
+                        syncNetworksBatchLocked(
+                            targetNetworks = snapshot,
+                            stopDeselected = false,
+                            settings = latestSettings,
+                            forceRestart = true,
+                        )
+                    if (vpnEnabled && _serviceRunning.value && startedCount > 0) {
+                        engine.states.value.forEach { (name, state) ->
+                            (state as? InstanceState.Running)?.info?.let { reconcileTunLocked(name, it) }
+                        }
+                    } else if (!vpnEnabled && _serviceRunning.value && startedCount > 0) {
+                        platform.startForegroundService(noTunText(runningConfigs.keys))
+                    }
+                }
+            }
+    }
+
     private fun clearAllInstancesLocked() {
+        wifiSwitchReloadJob?.cancel()
+        wifiSwitchReloadJob = null
         connectWatchdogJobs.values.forEach { it.cancel() }
         connectWatchdogJobs.clear()
         recoveryJobs.values.forEach { it.cancel() }
@@ -2194,6 +2263,7 @@ class VpnController internal constructor(
     companion object {
         private const val TAG = "VpnController"
         private const val GLOBAL_NET_RELOAD_DEBOUNCE_MS = 600L
+        private const val WIFI_SWITCH_RECONNECT_COOLDOWN_MS = 15_000L
         private const val CONNECT_WATCHDOG_TIMEOUT_MS = 10_000L
         private const val OFFLINE_ALERT_DEBOUNCE_MS = 2_000L
         private const val RECOVERY_BASE_DELAY_MS = 3_000L

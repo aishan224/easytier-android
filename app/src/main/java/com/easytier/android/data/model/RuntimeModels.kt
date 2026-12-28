@@ -264,9 +264,41 @@ data class TunnelInfo(
     @SerialName("local_addr") val localAddr: UrlValue? = null,
     @SerialName("remote_addr") val remoteAddr: UrlValue? = null,
 ) {
-    /** 展示用协议名（tcp / udp / wg / …）。 */
+    /** 展示用协议名（tcp / udp / wg / …；IPv6 链路显示为 tcp6 / udp6 / …）。 */
     val protoLabel: String
-        get() = tunnelType.substringBefore("://").ifBlank { tunnelType }.ifBlank { "--" }
+        get() {
+            val base = tunnelType.substringBefore("://").ifBlank { tunnelType }.ifBlank { return "--" }
+            if (base.endsWith("6") || !isIpv6Tunnel()) return base
+            return "${base}6"
+        }
+
+    private fun isIpv6Tunnel(): Boolean {
+        val version = classifyUrlIpVersion(remoteAddr?.url) ?: classifyUrlIpVersion(localAddr?.url)
+        return version == 6
+    }
+}
+
+private val IPV4_HOST_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+
+/** 从形如 `tcp://[2409::1]:11010` 或 `udp://1.2.3.4:11010` 的 URL 中识别 IP 版本（4 / 6 / null）。 */
+internal fun classifyUrlIpVersion(rawUrl: String?): Int? {
+    val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val authority =
+        trimmed
+            .substringAfter("://", missingDelimiterValue = trimmed)
+            .substringBefore('/')
+            .substringBefore('?')
+            .substringBefore('#')
+            .substringAfterLast('@')
+    if (authority.startsWith("[")) {
+        val host = authority.substringAfter('[').substringBefore(']', missingDelimiterValue = "")
+        if (host.isEmpty() || !host.contains(':')) return null
+        val lower = host.lowercase()
+        if (lower.startsWith("::ffff:") || lower.startsWith("0:0:0:0:0:ffff:")) return 4
+        return 6
+    }
+    val host = authority.substringBefore(':')
+    return if (IPV4_HOST_REGEX.matches(host)) 4 else null
 }
 
 @Serializable
