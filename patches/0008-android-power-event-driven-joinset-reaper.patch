@@ -1,0 +1,839 @@
+diff --git a/easytier-core/src/connectivity/hole_punch/tcp.rs b/easytier-core/src/connectivity/hole_punch/tcp.rs
+index 3685e07..2bc6f0f 100644
+--- a/easytier-core/src/connectivity/hole_punch/tcp.rs
++++ b/easytier-core/src/connectivity/hole_punch/tcp.rs
+@@ -29,7 +29,8 @@ use crate::{
+         transport::ConnectedTransport,
+     },
+     foundation::task::{
+-        ExternalTaskSignal, PeerTaskLauncher, PeerTaskManager, reap_joinset_background,
++        ExternalTaskSignal, JoinSetReaper, PeerTaskLauncher, PeerTaskManager,
++        reap_joinset_background, spawn_reapable,
+     },
+     peers::PeerConnectionOrigin,
+     proto::{
+@@ -448,6 +449,7 @@ where
+     socket_context: SocketContext,
+     transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
+     tasks: Arc<Mutex<JoinSet<()>>>,
++    reaper_owner: JoinSetReaper,
+     reaper: Mutex<Option<AbortOnDropHandle<()>>>,
+     stopping: AtomicBool,
+ }
+@@ -468,6 +470,7 @@ where
+             socket_context,
+             transport_sink,
+             tasks: Arc::new(Mutex::new(JoinSet::new())),
++            reaper_owner: JoinSetReaper::new(),
+             reaper: Mutex::new(None),
+             stopping: AtomicBool::new(true),
+         })
+@@ -483,7 +486,11 @@ where
+             self.stopping.store(false, Ordering::Release);
+         }
+         reaper.replace(AbortOnDropHandle::new(tokio::spawn(
+-            reap_joinset_background(Arc::downgrade(&self.tasks), "tcp hole punch"),
++            reap_joinset_background(
++                Arc::downgrade(&self.tasks),
++                self.reaper_owner.signal(),
++                "tcp hole punch",
++            ),
+         )));
+     }
+ 
+@@ -566,7 +573,7 @@ where
+         if self.stopping.load(Ordering::Acquire) {
+             return Err(rpc_types::error::Error::Shutdown);
+         }
+-        tasks.spawn(async move {
++        spawn_reapable(&mut tasks, &self.reaper_owner.signal(), async move {
+             let _ = try_connect_to_remote(
+                 host,
+                 transport_sink,
+diff --git a/easytier-core/src/connectivity/hole_punch/udp/socket_array.rs b/easytier-core/src/connectivity/hole_punch/udp/socket_array.rs
+index 36f741a..b0db4d3 100644
+--- a/easytier-core/src/connectivity/hole_punch/udp/socket_array.rs
++++ b/easytier-core/src/connectivity/hole_punch/udp/socket_array.rs
+@@ -9,7 +9,7 @@ use tokio::task::JoinSet;
+ use tracing::{Instrument, Level, instrument};
+ 
+ use crate::{
+-    foundation::task::reap_joinset_background,
++    foundation::task::{JoinSetReaper, reap_joinset_background, spawn_reapable},
+     packet::{HOLE_PUNCH_PACKET_BODY_LEN, hole_punch_packet_tid},
+     socket::{
+         IpVersion, SocketContext,
+@@ -41,6 +41,7 @@ where
+     socket_factory: Arc<R>,
+     socket_context: SocketContext,
+     tasks: Arc<Mutex<JoinSet<()>>>,
++    tasks_reaper: JoinSetReaper,
+ 
+     tid_to_socket: Arc<DashMap<u32, Vec<PunchedUdpSocket<R::Socket>>>>,
+ }
+@@ -55,8 +56,10 @@ where
+         socket_context: SocketContext,
+     ) -> Self {
+         let tasks = Arc::new(Mutex::new(JoinSet::new()));
++        let tasks_reaper = JoinSetReaper::new();
+         tokio::spawn(reap_joinset_background(
+             Arc::downgrade(&tasks),
++            tasks_reaper.signal(),
+             "UdpSocketArray",
+         ));
+ 
+@@ -66,6 +69,7 @@ where
+             socket_factory,
+             socket_context,
+             tasks,
++            tasks_reaper,
+ 
+             tid_to_socket: Arc::new(DashMap::new()),
+         }
+@@ -80,7 +84,9 @@ where
+         let local_addr = socket.local_addr()?;
+         let tid_to_socket = self.tid_to_socket.clone();
+         socket_map.insert(local_addr, socket.clone());
+-        self.tasks.lock().unwrap().spawn(
++        spawn_reapable(
++            &mut self.tasks.lock().unwrap(),
++            &self.tasks_reaper.signal(),
+             async move {
+                 let socket_map_guard = RemoveSocketOnDrop {
+                     sockets: socket_map,
+diff --git a/easytier-core/src/foundation/task.rs b/easytier-core/src/foundation/task.rs
+index 50f8519..d59092b 100644
+--- a/easytier-core/src/foundation/task.rs
++++ b/easytier-core/src/foundation/task.rs
+@@ -1,6 +1,10 @@
+ use std::{
++    future::Future,
+     result::Result,
+-    sync::{Arc, Mutex, Weak, atomic::Ordering},
++    sync::{
++        Arc, Mutex, Weak,
++        atomic::{AtomicBool, AtomicUsize, Ordering},
++    },
+     time::Duration,
+ };
+ 
+@@ -15,20 +19,183 @@ use tokio::{
+ };
+ use tokio_util::task::AbortOnDropHandle;
+ 
+-pub(crate) async fn reap_joinset_background<T>(tasks: Weak<Mutex<JoinSet<T>>>, origin: &'static str)
++struct JoinSetReaperInner {
++    notify: Notify,
++    pending_completions: AtomicUsize,
++    closed: AtomicBool,
++}
++
++pub(crate) struct JoinSetReaper {
++    inner: Arc<JoinSetReaperInner>,
++}
++
++impl Default for JoinSetReaper {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl JoinSetReaper {
++    pub(crate) fn new() -> Self {
++        Self {
++            inner: Arc::new(JoinSetReaperInner {
++                notify: Notify::new(),
++                pending_completions: AtomicUsize::new(0),
++                closed: AtomicBool::new(false),
++            }),
++        }
++    }
++
++    pub(crate) fn signal(&self) -> JoinSetReaperSignal {
++        JoinSetReaperSignal {
++            inner: self.inner.clone(),
++        }
++    }
++}
++
++impl Drop for JoinSetReaper {
++    fn drop(&mut self) {
++        self.inner.closed.store(true, Ordering::Release);
++        self.inner.notify.notify_waiters();
++    }
++}
++
++#[derive(Clone)]
++pub(crate) struct JoinSetReaperSignal {
++    inner: Arc<JoinSetReaperInner>,
++}
++
++impl JoinSetReaperSignal {
++    fn record_reaped(&self, count: usize) {
++        let mut current = self.inner.pending_completions.load(Ordering::Acquire);
++        loop {
++            let next = current.saturating_sub(count);
++            match self.inner.pending_completions.compare_exchange_weak(
++                current,
++                next,
++                Ordering::AcqRel,
++                Ordering::Acquire,
++            ) {
++                Ok(_) => break,
++                Err(actual) => current = actual,
++            }
++        }
++    }
++
++    fn pending_completions(&self) -> usize {
++        self.inner.pending_completions.load(Ordering::Acquire)
++    }
++}
++
++struct TaskCompletionGuard {
++    inner: Arc<JoinSetReaperInner>,
++}
++
++impl Drop for TaskCompletionGuard {
++    fn drop(&mut self) {
++        self.inner
++            .pending_completions
++            .fetch_add(1, Ordering::AcqRel);
++        self.inner.notify.notify_waiters();
++    }
++}
++
++pub(crate) fn spawn_reapable<T, F>(
++    tasks: &mut JoinSet<T>,
++    signal: &JoinSetReaperSignal,
++    fut: F,
++) -> tokio::task::AbortHandle
+ where
+     T: Send + 'static,
++    F: Future<Output = T> + Send + 'static,
++{
++    let mut reaped = 0usize;
++    while tasks.try_join_next().is_some() {
++        reaped += 1;
++    }
++    if reaped > 0 {
++        signal.record_reaped(reaped);
++    }
++
++    let guard = TaskCompletionGuard {
++        inner: signal.inner.clone(),
++    };
++    tasks.spawn(async move {
++        let _guard = guard;
++        fut.await
++    })
++}
++
++async fn reap_joinset_background_inner<T, H>(
++    tasks: Weak<Mutex<JoinSet<T>>>,
++    signal: JoinSetReaperSignal,
++    origin: &'static str,
++    mut on_wake: H,
++) where
++    T: Send + 'static,
++    H: FnMut(),
+ {
++    let mut zero_reap_retries = 0u8;
+     loop {
+-        crate::foundation::time::sleep(Duration::from_secs(1)).await;
+-        let Some(tasks) = tasks.upgrade() else {
++        let notified = signal.inner.notify.notified();
++        tokio::pin!(notified);
++        notified.as_mut().enable();
++
++        if signal.inner.closed.load(Ordering::Acquire) {
++            break;
++        }
++        let Some(tasks_arc) = tasks.upgrade() else {
+             break;
+         };
+-        while tasks.lock().unwrap().try_join_next().is_some() {}
++
++        let (reaped, has_remaining) = {
++            let mut guard = tasks_arc.lock().unwrap();
++            let mut reaped = 0usize;
++            while guard.try_join_next().is_some() {
++                reaped += 1;
++            }
++            (reaped, !guard.is_empty())
++        };
++        drop(tasks_arc);
++
++        if reaped > 0 {
++            signal.record_reaped(reaped);
++            zero_reap_retries = 0;
++        }
++
++        if !has_remaining {
++            signal.inner.pending_completions.store(0, Ordering::Release);
++            zero_reap_retries = 0;
++        } else if signal.pending_completions() > 0 {
++            zero_reap_retries = zero_reap_retries.saturating_add(1);
++            if zero_reap_retries <= 8 {
++                tokio::task::yield_now().await;
++                continue;
++            }
++            if zero_reap_retries <= 16 {
++                crate::foundation::time::sleep(Duration::from_millis(1)).await;
++                continue;
++            }
++            signal.inner.pending_completions.store(0, Ordering::Release);
++            zero_reap_retries = 0;
++        }
++
++        notified.await;
++        on_wake();
+     }
+     tracing::debug!(origin, "joinset task reaper exited");
+ }
+ 
++pub(crate) async fn reap_joinset_background<T>(
++    tasks: Weak<Mutex<JoinSet<T>>>,
++    signal: JoinSetReaperSignal,
++    origin: &'static str,
++) where
++    T: Send + 'static,
++{
++    reap_joinset_background_inner(tasks, signal, origin, || {}).await;
++}
++
+ pub struct ExternalTaskSignal {
+     version: AtomicU64,
+     notify: Notify,
+@@ -302,12 +469,15 @@ mod tests {
+     #[tokio::test]
+     async fn joinset_reaper_does_not_keep_task_set_alive() {
+         let tasks = Arc::new(Mutex::new(JoinSet::new()));
++        let reaper = JoinSetReaper::new();
+         let weak_tasks = Arc::downgrade(&tasks);
+-        tasks
+-            .lock()
+-            .unwrap()
+-            .spawn(reap_joinset_background(weak_tasks.clone(), "test"));
++        tasks.lock().unwrap().spawn(reap_joinset_background(
++            weak_tasks.clone(),
++            reaper.signal(),
++            "test",
++        ));
+ 
++        drop(reaper);
+         drop(tasks);
+ 
+         assert!(weak_tasks.upgrade().is_none());
+diff --git a/easytier-core/src/gateway/dataplane/mod.rs b/easytier-core/src/gateway/dataplane/mod.rs
+index 9ec1397..457b785 100644
+--- a/easytier-core/src/gateway/dataplane/mod.rs
++++ b/easytier-core/src/gateway/dataplane/mod.rs
+@@ -26,13 +26,13 @@ use std::{
+ use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
+ use tokio::{
+     select,
+-    sync::{Mutex, mpsc},
++    sync::{Mutex, Notify, mpsc},
+     task::JoinSet,
+ };
+ 
+ use crate::{
+     config::runtime::CoreRuntimeConfigStore,
+-    foundation::task::reap_joinset_background,
++    foundation::task::{JoinSetReaper, reap_joinset_background, spawn_reapable},
+     gateway::{
+         proxy::{
+             traits::TcpProxyStream,
+@@ -204,12 +204,14 @@ where
+     pub(super) socket_context: SocketContext,
+ 
+     pub(super) runtime_tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
++    runtime_tasks_reaper: JoinSetReaper,
+     packet_sender: mpsc::Sender<ZCPacket>,
+     packet_recv: Arc<Mutex<mpsc::Receiver<ZCPacket>>>,
+ 
+     net: Arc<Mutex<Option<SmoltcpPlane>>>,
+     pub(super) entries: FlowSet,
+     udp_fragments: Arc<std::sync::Mutex<UdpFragments>>,
++    fragment_gc_notify: Arc<Notify>,
+ 
+     data_plane_consumers: Arc<DataPlaneConsumers>,
+     // Tracks whether the smoltcp `net` is ready for data-plane callers.
+@@ -294,12 +296,19 @@ where
+                 if Some(destination) != local_ip {
+                     return PeerPacketFilterResult::Pass(packet);
+                 }
+-                return self.udp_fragments.lock().unwrap().process(
++                let mut fragments = self.udp_fragments.lock().unwrap();
++                let result = fragments.process(
+                     packet,
+                     local_ip,
+                     &self.entries,
+                     &self.packet_sender,
+                 );
++                let has_fragments = !fragments.is_empty();
++                drop(fragments);
++                if has_fragments {
++                    self.fragment_gc_notify.notify_one();
++                }
++                return result;
+             }
+         };
+ 
+@@ -355,12 +364,14 @@ where
+             socket_context,
+ 
+             runtime_tasks: Arc::new(std::sync::Mutex::new(JoinSet::new())),
++            runtime_tasks_reaper: JoinSetReaper::new(),
+             packet_recv: Arc::new(Mutex::new(packet_recv)),
+             packet_sender,
+ 
+             net: Arc::new(Mutex::new(None)),
+             entries: Arc::new(FlowTable::default()),
+             udp_fragments: Arc::new(std::sync::Mutex::new(UdpFragments::default())),
++            fragment_gc_notify: Arc::new(Notify::new()),
+ 
+             data_plane_consumers: Arc::new(DataPlaneConsumers::new()),
+             data_plane_net_ready: tokio::sync::watch::channel(false).0,
+@@ -395,20 +406,24 @@ where
+         let packet_recv = self.packet_recv.clone();
+         let entries = self.entries.clone();
+         let udp_fragments = self.udp_fragments.clone();
++        let fragment_gc_notify = self.fragment_gc_notify.clone();
+         let data_plane_consumers = self.data_plane_consumers.clone();
+         let data_plane_net_ready = self.data_plane_net_ready.clone();
+-        self.runtime_tasks.lock().unwrap().spawn(async move {
++        spawn_reapable(
++            &mut self.runtime_tasks.lock().unwrap(),
++            &self.runtime_tasks_reaper.signal(),
++            async move {
+             let mut prev_ipv4 = None;
+-            let mut fragment_gc = tokio::time::interval(Duration::from_secs(1));
+             let mut peer_changes = runtime_config.subscribe_peer_runtime_changes();
+             loop {
+                 // Run housekeeping regardless of which select branch woke us.
+                 let cur_ipv4 = Self::runtime_ipv4(&runtime_config);
+-                {
++                let has_fragments = {
+                     let mut fragments = udp_fragments.lock().unwrap();
+                     fragments.set_local_ip(cur_ipv4.map(|ip| ip.address()));
+                     fragments.remove_expired();
+-                }
++                    !fragments.is_empty()
++                };
+                 let data_plane_active = data_plane_consumers.has_consumers();
+ 
+                 if !data_plane_active {
+@@ -440,7 +455,8 @@ where
+                     let _ = data_plane_net_ready.send_replace(false);
+                     select! {
+                         _ = peer_changes.changed() => {}
+-                        _ = fragment_gc.tick() => {}
++                        _ = fragment_gc_notify.notified(), if !has_fragments => {}
++                        _ = crate::foundation::time::sleep(Duration::from_secs(1)), if has_fragments => {}
+                         _ = data_plane_consumers.changed() => {}
+                     }
+                     continue;
+@@ -498,7 +514,8 @@ where
+ 
+                 select! {
+                     _ = peer_changes.changed() => {}
+-                    _ = fragment_gc.tick() => {}
++                    _ = fragment_gc_notify.notified(), if !has_fragments => {}
++                    _ = crate::foundation::time::sleep(Duration::from_secs(1)), if has_fragments => {}
+                     _ = data_plane_consumers.changed() => {}
+                 }
+             }
+@@ -519,6 +536,7 @@ where
+             .unwrap()
+             .spawn(reap_joinset_background(
+                 Arc::downgrade(&self.runtime_tasks),
++                self.runtime_tasks_reaper.signal(),
+                 "data plane runtime",
+             ));
+         self.run_net_update_task().await;
+diff --git a/easytier-core/src/gateway/dataplane/stack.rs b/easytier-core/src/gateway/dataplane/stack.rs
+index 61e5b2b..1cb9168 100644
+--- a/easytier-core/src/gateway/dataplane/stack.rs
++++ b/easytier-core/src/gateway/dataplane/stack.rs
+@@ -12,7 +12,7 @@ use tokio::{
+ };
+ 
+ use crate::{
+-    foundation::task::reap_joinset_background,
++    foundation::task::{JoinSetReaper, reap_joinset_background, spawn_reapable},
+     gateway::smoltcp::{BufferSize, Net, NetConfig, channel_device},
+     packet::ZCPacket,
+     peers::peer_manager::PeerManagerCore,
+@@ -25,6 +25,7 @@ pub(super) struct SmoltcpPlane {
+     pub(super) net: Arc<Net>,
+     generation: DataPlaneIoGuard,
+     _forward_tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
++    _forward_tasks_reaper: JoinSetReaper,
+ }
+ 
+ impl SmoltcpPlane {
+@@ -34,6 +35,8 @@ impl SmoltcpPlane {
+         packet_recv: Arc<Mutex<mpsc::Receiver<ZCPacket>>>,
+     ) -> Self {
+         let mut forward_tasks = JoinSet::new();
++        let forward_tasks_reaper = JoinSetReaper::new();
++        let forward_tasks_signal = forward_tasks_reaper.signal();
+         let mut capabilities = smoltcp::phy::DeviceCapabilities::default();
+         // Fragment offsets are expressed in eight-byte units.
+         capabilities.max_transmission_unit = 1284;
+@@ -41,7 +44,7 @@ impl SmoltcpPlane {
+         let (device, stack_sink, mut stack_stream) =
+             channel_device::ChannelDevice::new(capabilities);
+ 
+-        forward_tasks.spawn(async move {
++        spawn_reapable(&mut forward_tasks, &forward_tasks_signal, async move {
+             let mut packet_recv = packet_recv.lock().await;
+             while let Some(packet) = packet_recv.recv().await {
+                 tracing::trace!(?packet, "deliver peer packet to smoltcp");
+@@ -52,7 +55,7 @@ impl SmoltcpPlane {
+             tracing::debug!("peer-to-smoltcp bridge stopped");
+         });
+ 
+-        forward_tasks.spawn(async move {
++        spawn_reapable(&mut forward_tasks, &forward_tasks_signal, async move {
+             while let Some(data) = stack_stream.recv().await {
+                 let Ok(ipv4) = Ipv4Packet::new_checked(&data) else {
+                     tracing::error!(?data, "smoltcp emitted a non-IPv4 packet");
+@@ -108,6 +111,7 @@ impl SmoltcpPlane {
+         let forward_tasks = Arc::new(std::sync::Mutex::new(forward_tasks));
+         forward_tasks.lock().unwrap().spawn(reap_joinset_background(
+             Arc::downgrade(&forward_tasks),
++            forward_tasks_signal,
+             "SmoltcpPlane",
+         ));
+ 
+@@ -116,6 +120,7 @@ impl SmoltcpPlane {
+             net: Arc::new(net),
+             generation: DataPlaneIoGuard::new(),
+             _forward_tasks: forward_tasks,
++            _forward_tasks_reaper: forward_tasks_reaper,
+         }
+     }
+ 
+diff --git a/easytier-core/src/gateway/dataplane/tests.rs b/easytier-core/src/gateway/dataplane/tests.rs
+index d22f105..3485865 100644
+--- a/easytier-core/src/gateway/dataplane/tests.rs
++++ b/easytier-core/src/gateway/dataplane/tests.rs
+@@ -32,11 +32,13 @@ fn test_gateway() -> Arc<DataPlaneRuntime<TestHost>> {
+         host: host.clone(),
+         socket_context: SocketContext::default(),
+         runtime_tasks: Arc::new(std::sync::Mutex::new(JoinSet::new())),
++        runtime_tasks_reaper: JoinSetReaper::new(),
+         packet_sender,
+         packet_recv: Arc::new(Mutex::new(packet_recv)),
+         net: Arc::new(Mutex::new(None)),
+         entries: Arc::new(FlowTable::default()),
+         udp_fragments: Arc::new(std::sync::Mutex::new(UdpFragments::default())),
++        fragment_gc_notify: Arc::new(Notify::new()),
+         data_plane_consumers: Arc::new(DataPlaneConsumers::new()),
+         data_plane_net_ready: tokio::sync::watch::channel(false).0,
+         pipeline_guard: Mutex::new(None),
+diff --git a/easytier-core/src/gateway/dataplane/udp_fragments.rs b/easytier-core/src/gateway/dataplane/udp_fragments.rs
+index 6fd0e55..aab377c 100644
+--- a/easytier-core/src/gateway/dataplane/udp_fragments.rs
++++ b/easytier-core/src/gateway/dataplane/udp_fragments.rs
+@@ -82,6 +82,10 @@ impl UdpFragments {
+         }
+     }
+ 
++    pub(super) fn is_empty(&self) -> bool {
++        self.packets.is_empty()
++    }
++
+     pub(super) fn remove_expired(&mut self) {
+         let now = Instant::now();
+         while self
+diff --git a/easytier-core/src/gateway/port_forward.rs b/easytier-core/src/gateway/port_forward.rs
+index dd02e12..a6ad57e 100644
+--- a/easytier-core/src/gateway/port_forward.rs
++++ b/easytier-core/src/gateway/port_forward.rs
+@@ -26,7 +26,7 @@ use tokio_util::{
+ use crate::{
+     config::{gateway::PortForwardConfig, runtime::CoreRuntimeConfigStore},
+     events::{CoreEvent, CoreEventSink},
+-    foundation::task::reap_joinset_background,
++    foundation::task::{JoinSetReaper, reap_joinset_background, spawn_reapable},
+     gateway::dataplane::{
+         DataPlaneConsumerLease, DataPlaneRuntime, DataPlaneTcpConnectOptions, DataPlaneTcpStream,
+         DataPlaneUdpSocket,
+@@ -216,6 +216,7 @@ where
+     socket_context: SocketContext,
+     events: Arc<dyn CoreEventSink>,
+     tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
++    tasks_reaper: JoinSetReaper,
+     listeners: std::sync::Mutex<HashMap<(String, SocketAddr), PortForwardListener>>,
+     udp_clients: Arc<DashMap<UdpClientKey, Arc<UdpClientInfo<H>>>>,
+     udp_response_tasks: Arc<DashMap<UdpClientKey, AbortOnDropHandle<()>>>,
+@@ -246,6 +247,7 @@ where
+             socket_context,
+             events,
+             tasks: Arc::new(std::sync::Mutex::new(JoinSet::new())),
++            tasks_reaper: JoinSetReaper::new(),
+             listeners: std::sync::Mutex::new(HashMap::new()),
+             udp_clients: Arc::new(DashMap::new()),
+             udp_response_tasks: Arc::new(DashMap::new()),
+@@ -262,6 +264,7 @@ where
+         }
+         self.tasks.lock().unwrap().spawn(reap_joinset_background(
+             Arc::downgrade(&self.tasks),
++            self.tasks_reaper.signal(),
+             "port-forward adapter",
+         ));
+         self.start_udp_reaper();
+@@ -426,12 +429,16 @@ where
+ 
+         let data_plane = self.data_plane.clone();
+         let connections = Arc::new(std::sync::Mutex::new(JoinSet::new()));
++        let connections_reaper = JoinSetReaper::new();
++        let connections_signal = connections_reaper.signal();
+         connections.lock().unwrap().spawn(reap_joinset_background(
+             Arc::downgrade(&connections),
++            connections_signal.clone(),
+             "TCP port-forward connections",
+         ));
+         let host = self.host.clone();
+         let task = AbortOnDropHandle::new(tokio::spawn(async move {
++            let _connections_reaper = connections_reaper;
+             let cancel = task_cancel;
+             let mut listener = Some(listener);
+             loop {
+@@ -448,7 +455,10 @@ where
+                     "port-forward accepted local connection"
+                 );
+                 let data_plane = data_plane.clone();
+-                connections.lock().unwrap().spawn(async move {
++                spawn_reapable(
++                    &mut connections.lock().unwrap(),
++                    &connections_signal,
++                    async move {
+                     tracing::info!(
+                         ?source_addr,
+                         ?dst_addr,
+@@ -631,7 +641,10 @@ where
+     fn start_udp_reaper(&self) {
+         let udp_clients = self.udp_clients.clone();
+         let response_tasks = self.udp_response_tasks.clone();
+-        self.tasks.lock().unwrap().spawn(async move {
++        spawn_reapable(
++            &mut self.tasks.lock().unwrap(),
++            &self.tasks_reaper.signal(),
++            async move {
+             loop {
+                 crate::foundation::time::sleep(Duration::from_secs(30)).await;
+                 let now = Instant::now();
+diff --git a/easytier-core/src/gateway/socks5/adapter.rs b/easytier-core/src/gateway/socks5/adapter.rs
+index 6dc8911..12429e4 100644
+--- a/easytier-core/src/gateway/socks5/adapter.rs
++++ b/easytier-core/src/gateway/socks5/adapter.rs
+@@ -13,7 +13,7 @@ use tokio::{sync::Mutex, task::JoinSet};
+ 
+ use crate::{
+     config::runtime::CoreRuntimeConfigStore,
+-    foundation::task::reap_joinset_background,
++    foundation::task::{JoinSetReaper, reap_joinset_background, spawn_reapable},
+     gateway::dataplane::{
+         DataPlaneConsumerLease, DataPlaneError, DataPlaneErrorKind, DataPlaneRuntime,
+         DataPlaneTcpConnectOptions, DataPlaneTcpStream,
+@@ -120,6 +120,7 @@ where
+     command_runtime: Arc<HostSocks5ServerRuntime<H>>,
+     consumer_lease: Mutex<Option<DataPlaneConsumerLease>>,
+     tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
++    tasks_reaper: JoinSetReaper,
+ }
+ 
+ impl<H> Socks5GatewayAdapter<H>
+@@ -143,6 +144,7 @@ where
+             command_runtime: Arc::new(HostSocks5ServerRuntime::new(host, dns, socket_context)),
+             consumer_lease: Mutex::new(None),
+             tasks: Arc::new(std::sync::Mutex::new(JoinSet::new())),
++            tasks_reaper: JoinSetReaper::new(),
+         })
+     }
+ 
+@@ -158,24 +160,31 @@ where
+         let listener = self.host.bind_tcp(options.with_bind(bind)).await?;
+         let consumer_lease = self.data_plane.acquire_consumer_lease()?;
+ 
++        let tasks_signal = self.tasks_reaper.signal();
+         self.tasks.lock().unwrap().spawn(reap_joinset_background(
+             Arc::downgrade(&self.tasks),
++            tasks_signal.clone(),
+             "SOCKS5 gateway adapter",
+         ));
+         let data_plane = self.data_plane.clone();
+         let command_runtime = self.command_runtime.clone();
+         let session_tasks = self.tasks.clone();
+-        self.tasks.lock().unwrap().spawn(async move {
++        let session_signal = tasks_signal.clone();
++        spawn_reapable(&mut self.tasks.lock().unwrap(), &tasks_signal, async move {
+             loop {
+                 match listener.accept().await {
+                     Ok((socket, source_addr)) => {
+                         tracing::info!(?source_addr, "accepted a SOCKS5 connection");
+-                        session_tasks.lock().unwrap().spawn(handle_socks5_stream(
+-                            socket,
+-                            data_plane.clone(),
+-                            source_addr,
+-                            command_runtime.clone(),
+-                        ));
++                        spawn_reapable(
++                            &mut session_tasks.lock().unwrap(),
++                            &session_signal,
++                            handle_socks5_stream(
++                                socket,
++                                data_plane.clone(),
++                                source_addr,
++                                command_runtime.clone(),
++                            ),
++                        );
+                     }
+                     Err(error) => {
+                         tracing::error!(?error, "SOCKS5 accept failed");
+diff --git a/easytier-core/src/listener/mod.rs b/easytier-core/src/listener/mod.rs
+index 8d120a6..b17814e 100644
+--- a/easytier-core/src/listener/mod.rs
++++ b/easytier-core/src/listener/mod.rs
+@@ -428,9 +428,8 @@ async fn run_accepted_task_runner(
+     handler_tasks: Arc<Mutex<JoinSet<()>>>,
+     cancel: CancellationToken,
+ ) {
+-    // Preserve the reaping deadline when new accepts win the select.
+-    let mut reap_interval = crate::foundation::time::interval(Duration::from_secs(1));
+     loop {
++        let has_handlers = !handler_tasks.lock().await.is_empty();
+         tokio::select! {
+             _ = cancel.cancelled() => break,
+             maybe_task = accepted_task_rx.recv() => {
+@@ -441,7 +440,7 @@ async fn run_accepted_task_runner(
+                     None => break,
+                 }
+             }
+-            _ = reap_interval.tick() => {
++            _ = crate::foundation::time::sleep(Duration::from_secs(1)), if has_handlers => {
+                 let mut handler_tasks = handler_tasks.lock().await;
+                 while let Some(task) = handler_tasks.try_join_next() {
+                     if let Err(error) = task {
+diff --git a/easytier-core/src/peers/foreign_network/mod.rs b/easytier-core/src/peers/foreign_network/mod.rs
+index ec0b4a0..ad00887 100644
+--- a/easytier-core/src/peers/foreign_network/mod.rs
++++ b/easytier-core/src/peers/foreign_network/mod.rs
+@@ -26,7 +26,7 @@ use crate::{
+     config::{CoreConfig, NodeConfig, PeerId},
+     foundation::{
+         stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
+-        task::reap_joinset_background,
++        task::{JoinSetReaper, reap_joinset_background, spawn_reapable},
+         token_bucket::ArcByteLimiter,
+     },
+     packet::{PacketType, ZCPacket},
+@@ -893,6 +893,7 @@ pub(crate) struct ForeignNetworkManager {
+     data: Arc<ForeignNetworkManagerData>,
+ 
+     tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
++    tasks_reaper: JoinSetReaper,
+     task_reaper: Mutex<Option<tokio::task::JoinHandle<()>>>,
+     lifecycle: RwLock<ForeignNetworkManagerState>,
+ }
+@@ -938,8 +939,10 @@ impl ForeignNetworkManager {
+         });
+ 
+         let tasks = Arc::new(std::sync::Mutex::new(JoinSet::new()));
++        let tasks_reaper = JoinSetReaper::new();
+         let task_reaper = tokio::spawn(reap_joinset_background(
+             Arc::downgrade(&tasks),
++            tasks_reaper.signal(),
+             "ForeignNetworkManager",
+         ));
+ 
+@@ -951,6 +954,7 @@ impl ForeignNetworkManager {
+             packet_sender_to_mgr,
+             data,
+             tasks,
++            tasks_reaper,
+             task_reaper: Mutex::new(Some(task_reaper)),
+             lifecycle: RwLock::new(ForeignNetworkManagerState::Running),
+         }
+@@ -1182,7 +1186,10 @@ impl ForeignNetworkManager {
+         let network_name = entry.network.network_name.clone();
+         let entry_for_cleanup = Arc::downgrade(entry);
+         let traffic_metrics = Arc::downgrade(&entry.traffic_metrics);
+-        self.tasks.lock().unwrap().spawn(async move {
++        spawn_reapable(
++            &mut self.tasks.lock().unwrap(),
++            &self.tasks_reaper.signal(),
++            async move {
+             loop {
+                 match s.recv().await {
+                     Ok(e) => {
+diff --git a/easytier-core/src/rpc/server.rs b/easytier-core/src/rpc/server.rs
+index 028c8b5..64e6322 100644
+--- a/easytier-core/src/rpc/server.rs
++++ b/easytier-core/src/rpc/server.rs
+@@ -16,7 +16,7 @@ use crate::{
+     foundation::{
+         small_map_shard_amount,
+         stats::{ArcRpcMetrics, RpcMetricLabels, RpcMetricsProvider},
+-        task::reap_joinset_background,
++        task::{JoinSetReaper, reap_joinset_background, spawn_reapable},
+     },
+     proto::{
+         common::{self, RpcCompressionInfo, RpcPacket, RpcRequest, RpcResponse, TunnelInfo},
+@@ -51,6 +51,7 @@ pub struct Server {
+     transport: Mutex<Transport>,
+     tasks: Arc<Mutex<JoinSet<()>>>,
+     handler_tasks: Arc<Mutex<JoinSet<()>>>,
++    handler_tasks_reaper: JoinSetReaper,
+     stopped: Arc<AtomicBool>,
+     packet_mergers: Arc<DashMap<PacketMergerKey, PacketMerger>>,
+     metrics: Option<ArcRpcMetrics>,
+@@ -76,6 +77,7 @@ impl Server {
+             transport: Mutex::new(MpscTunnel::new(ring_b, None)),
+             tasks: Arc::new(Mutex::new(JoinSet::new())),
+             handler_tasks: Arc::new(Mutex::new(JoinSet::new())),
++            handler_tasks_reaper: JoinSetReaper::new(),
+             stopped: Arc::new(AtomicBool::new(false)),
+             packet_mergers: Arc::new(DashMap::with_shard_amount(small_map_shard_amount())),
+             metrics: None,
+@@ -122,8 +124,10 @@ impl Server {
+     pub(crate) fn run_with_tunnel_info(&self, tunnel_info: Option<TunnelInfo>) {
+         self.stopped.store(false, Ordering::Relaxed);
+         let handler_tasks = self.handler_tasks.clone();
++        let handler_tasks_signal = self.handler_tasks_reaper.signal();
+         self.tasks.lock().unwrap().spawn(reap_joinset_background(
+             Arc::downgrade(&handler_tasks),
++            handler_tasks_signal.clone(),
+             "rpc server handlers",
+         ));
+ 
+@@ -187,13 +191,17 @@ impl Server {
+                         if stopped.load(Ordering::Relaxed) {
+                             return;
+                         }
+-                        handler_tasks.spawn(Self::handle_rpc(
+-                            mpsc.get_sink(),
+-                            packet,
+-                            reg.clone(),
+-                            tunnel_info.clone(),
+-                            metrics.clone(),
+-                        ));
++                        spawn_reapable(
++                            &mut handler_tasks,
++                            &handler_tasks_signal,
++                            Self::handle_rpc(
++                                mpsc.get_sink(),
++                                packet,
++                                reg.clone(),
++                                tunnel_info.clone(),
++                                metrics.clone(),
++                            ),
++                        );
+                     }
+                     Ok(None) => {}
+                     Err(err) => {

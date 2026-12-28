@@ -1,0 +1,394 @@
+diff --git a/easytier-core/src/connectivity/hole_punch/tcp.rs b/easytier-core/src/connectivity/hole_punch/tcp.rs
+index 2bc6f0f..6fa643b 100644
+--- a/easytier-core/src/connectivity/hole_punch/tcp.rs
++++ b/easytier-core/src/connectivity/hole_punch/tcp.rs
+@@ -440,6 +440,66 @@ fn is_symmetric_tcp_nat(nat_type: NatType) -> bool {
+     )
+ }
+ 
++#[cfg_attr(not(target_os = "android"), allow(dead_code))]
++fn tcp_hole_punch_unavailable_error() -> rpc_types::error::Error {
++    rpc_types::error::Error::InvalidServiceKey(
++        "TcpHolePunchRpc".to_owned(),
++        "TcpHolePunchRpc".to_owned(),
++    )
++}
++
++#[cfg_attr(not(target_os = "android"), allow(dead_code))]
++const REMOTE_COOLDOWN_INITIAL_SECS: u64 = 30;
++#[cfg_attr(not(target_os = "android"), allow(dead_code))]
++const REMOTE_COOLDOWN_MAX_SECS: u64 = 600;
++
++#[cfg_attr(not(target_os = "android"), allow(dead_code))]
++fn remote_cooldown_duration(failures: u32) -> Duration {
++    let shift = failures.saturating_sub(1).min(5);
++    let secs = REMOTE_COOLDOWN_INITIAL_SECS
++        .saturating_mul(1u64 << shift)
++        .min(REMOTE_COOLDOWN_MAX_SECS);
++    Duration::from_secs(secs)
++}
++
++#[cfg_attr(not(target_os = "android"), allow(dead_code))]
++struct TcpHolePunchCooldown {
++    entries: DashMap<IpAddr, (u32, Instant)>,
++}
++
++#[cfg_attr(not(target_os = "android"), allow(dead_code))]
++impl TcpHolePunchCooldown {
++    fn new() -> Self {
++        Self {
++            entries: DashMap::new(),
++        }
++    }
++
++    fn is_cooling_down(&self, ip: IpAddr) -> bool {
++        let Some(entry) = self.entries.get(&ip) else {
++            return false;
++        };
++        let (failures, failed_at) = *entry;
++        drop(entry);
++        failed_at.elapsed() < remote_cooldown_duration(failures)
++    }
++
++    fn record_failure(&self, ip: IpAddr) {
++        if self.entries.len() > 128 {
++            self.entries.retain(|_, (failures, failed_at)| {
++                failed_at.elapsed() < remote_cooldown_duration(*failures)
++            });
++        }
++        let mut entry = self.entries.entry(ip).or_insert((0, Instant::now()));
++        entry.0 = entry.0.saturating_add(1);
++        entry.1 = Instant::now();
++    }
++
++    fn record_success(&self, ip: IpAddr) {
++        self.entries.remove(&ip);
++    }
++}
++
+ struct TcpHolePunchServer<H>
+ where
+     H: TcpHolePunchHost,
+@@ -452,6 +512,8 @@ where
+     reaper_owner: JoinSetReaper,
+     reaper: Mutex<Option<AbortOnDropHandle<()>>>,
+     stopping: AtomicBool,
++    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
++    remote_cooldown: Arc<TcpHolePunchCooldown>,
+ }
+ 
+ impl<H> TcpHolePunchServer<H>
+@@ -473,6 +535,7 @@ where
+             reaper_owner: JoinSetReaper::new(),
+             reaper: Mutex::new(None),
+             stopping: AtomicBool::new(true),
++            remote_cooldown: Arc::new(TcpHolePunchCooldown::new()),
+         })
+     }
+ 
+@@ -520,7 +583,11 @@ where
+ {
+     type Controller = BaseController;
+ 
+-    #[tracing::instrument(skip(self), fields(a_mapped_addr = ?input.connector_mapped_addr), err)]
++    #[tracing::instrument(
++        skip(self),
++        fields(a_mapped_addr = ?input.connector_mapped_addr),
++        err(level = tracing::Level::DEBUG)
++    )]
+     async fn exchange_mapped_addr(
+         &self,
+         _controller: Self::Controller,
+@@ -533,6 +600,11 @@ where
+             tracing::warn!(?local_nat_type, "tcp hole punch rpc rejected (unknown)");
+             return Err(anyhow::anyhow!("tcp nat type unknown not supported").into());
+         }
++        #[cfg(target_os = "android")]
++        if is_symmetric_tcp_nat(local_nat_type) {
++            tracing::debug!(?local_nat_type, "tcp hole punch rpc rejected (symmetric nat)");
++            return Err(tcp_hole_punch_unavailable_error());
++        }
+ 
+         let remote_mapped_addr = input
+             .connector_mapped_addr
+@@ -547,17 +619,31 @@ where
+             return Err(anyhow::anyhow!("connector_mapped_addr is malformed").into());
+         }
+ 
++        #[cfg(target_os = "android")]
++        if self.remote_cooldown.is_cooling_down(remote_ip) {
++            tracing::debug!(
++                ?remote_mapped_addr,
++                "tcp hole punch rpc skipped (remote in cooldown)"
++            );
++            return Err(tcp_hole_punch_unavailable_error());
++        }
++
+         let local_port = select_local_port(
+             self.host.as_ref(),
+             self.socket_context.clone(),
+             remote_mapped_addr.is_ipv6(),
+         )
+         .await?;
+-        let local_mapped_addr = self
+-            .stun
+-            .get_tcp_port_mapping(local_port)
+-            .await
+-            .context("failed to get tcp port mapping")?;
++        let local_mapped_addr = match self.stun.get_tcp_port_mapping(local_port).await {
++            Ok(addr) => addr,
++            Err(error) => {
++                #[cfg(target_os = "android")]
++                self.remote_cooldown.record_failure(remote_ip);
++                return Err(error)
++                    .context("failed to get tcp port mapping")
++                    .map_err(Into::into);
++            }
++        };
+ 
+         tracing::info!(
+             ?remote_mapped_addr,
+@@ -569,12 +655,14 @@ where
+         let host = self.host.clone();
+         let socket_context = self.socket_context.clone();
+         let transport_sink = self.transport_sink.clone();
++        #[cfg(target_os = "android")]
++        let remote_cooldown = self.remote_cooldown.clone();
+         let mut tasks = self.tasks.lock().unwrap();
+         if self.stopping.load(Ordering::Acquire) {
+             return Err(rpc_types::error::Error::Shutdown);
+         }
+         spawn_reapable(&mut tasks, &self.reaper_owner.signal(), async move {
+-            let _ = try_connect_to_remote(
++            let result = try_connect_to_remote(
+                 host,
+                 transport_sink,
+                 remote_mapped_addr,
+@@ -584,6 +672,13 @@ where
+                 5,
+             )
+             .await;
++            #[cfg(target_os = "android")]
++            match result {
++                Ok(()) => remote_cooldown.record_success(remote_ip),
++                Err(_) => remote_cooldown.record_failure(remote_ip),
++            }
++            #[cfg(not(target_os = "android"))]
++            let _ = result;
+         });
+ 
+         Ok(TcpHolePunchResponse {
+diff --git a/easytier-core/src/connectivity/manual/mod.rs b/easytier-core/src/connectivity/manual/mod.rs
+index 86eb307..3bd41e9 100644
+--- a/easytier-core/src/connectivity/manual/mod.rs
++++ b/easytier-core/src/connectivity/manual/mod.rs
+@@ -299,6 +299,9 @@ pub struct ManualConnectorOptions {
+ impl Default for ManualConnectorOptions {
+     fn default() -> Self {
+         Self {
++            #[cfg(target_os = "android")]
++            reconnect_interval: Duration::from_secs(10),
++            #[cfg(not(target_os = "android"))]
+             reconnect_interval: Duration::from_secs(1),
+             connect_timeout: Duration::from_secs(2),
+             endpoint_discovery_timeout: Duration::from_secs(20),
+diff --git a/easytier-core/src/connectivity/stun/collector.rs b/easytier-core/src/connectivity/stun/collector.rs
+index 2213a8e..8cb8773 100644
+--- a/easytier-core/src/connectivity/stun/collector.rs
++++ b/easytier-core/src/connectivity/stun/collector.rs
+@@ -1,13 +1,13 @@
+ //! Per-instance STUN state and background detection lifecycle.
+ 
+ use std::{
+-    collections::BTreeSet,
++    collections::{BTreeSet, HashMap},
+     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+     sync::{
+         Arc, Mutex, RwLock,
+         atomic::{AtomicBool, Ordering},
+     },
+-    time::{Duration, SystemTime, UNIX_EPOCH},
++    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+ };
+ 
+ use async_trait::async_trait;
+@@ -77,14 +77,28 @@ where
+ const IPV4_INITIAL_RETRY_SECS: u64 = 10;
+ const IPV6_INITIAL_RETRY_SECS: u64 = 60;
+ #[cfg(target_os = "android")]
+-const IPV4_MAX_RETRY_SECS: u64 = 600;
++const IPV4_MAX_RETRY_SECS: u64 = 1800;
+ #[cfg(not(target_os = "android"))]
+ const IPV4_MAX_RETRY_SECS: u64 = IPV4_INITIAL_RETRY_SECS;
+ #[cfg(target_os = "android")]
+-const IPV6_MAX_RETRY_SECS: u64 = 600;
++const IPV6_MAX_RETRY_SECS: u64 = 1800;
+ #[cfg(not(target_os = "android"))]
+ const IPV6_MAX_RETRY_SECS: u64 = IPV6_INITIAL_RETRY_SECS;
+ 
++#[cfg_attr(not(target_os = "android"), allow(dead_code))]
++const TCP_STUN_COOLDOWN_INITIAL_SECS: u64 = 60;
++#[cfg_attr(not(target_os = "android"), allow(dead_code))]
++const TCP_STUN_COOLDOWN_MAX_SECS: u64 = 600;
++
++#[cfg_attr(not(target_os = "android"), allow(dead_code))]
++fn tcp_stun_cooldown_duration(failures: u32) -> Duration {
++    let shift = failures.saturating_sub(1).min(4);
++    let secs = TCP_STUN_COOLDOWN_INITIAL_SECS
++        .saturating_mul(1u64 << shift)
++        .min(TCP_STUN_COOLDOWN_MAX_SECS);
++    Duration::from_secs(secs)
++}
++
+ #[derive(Debug, Clone, Copy)]
+ struct StunRetryBackoff {
+     initial_secs: u64,
+@@ -132,6 +146,8 @@ where
+     redetect_notify: Arc<tokio::sync::Notify>,
+     tasks: Mutex<JoinSet<()>>,
+     started: AtomicBool,
++    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
++    tcp_server_cooldown: Mutex<HashMap<SocketAddr, (u32, Instant)>>,
+ }
+ 
+ impl<R, D> StunInfoCollector<R, D>
+@@ -204,6 +220,7 @@ where
+             redetect_notify: Arc::new(tokio::sync::Notify::new()),
+             tasks: Mutex::new(JoinSet::new()),
+             started: AtomicBool::new(false),
++            tcp_server_cooldown: Mutex::new(HashMap::new()),
+         }
+     }
+ 
+@@ -598,6 +615,22 @@ where
+         }
+ 
+         for server in servers {
++            #[cfg(target_os = "android")]
++            {
++                let cooling_down = self
++                    .tcp_server_cooldown
++                    .lock()
++                    .unwrap()
++                    .get(&server)
++                    .is_some_and(|(failures, failed_at)| {
++                        failed_at.elapsed() < tcp_stun_cooldown_duration(*failures)
++                    });
++                if cooling_down {
++                    tracing::debug!(?server, "tcp stun bind request skipped (in cooldown)");
++                    continue;
++                }
++            }
++
+             match tcp_bind_request(
+                 self.runtime.clone(),
+                 self.tcp_socket_context.clone(),
+@@ -607,17 +640,29 @@ where
+             .await
+             {
+                 Ok(response) => {
++                    #[cfg(target_os = "android")]
++                    self.tcp_server_cooldown.lock().unwrap().remove(&server);
+                     if let Some(mapped_addr) = response.mapped_socket_addr {
+                         return Ok(mapped_addr);
+                     }
+                 }
+-                Err(error) => tracing::warn!(?server, ?error, "tcp stun bind request failed"),
++                Err(error) => {
++                    #[cfg(target_os = "android")]
++                    {
++                        let mut cooldown = self.tcp_server_cooldown.lock().unwrap();
++                        let entry = cooldown.entry(server).or_insert((0, Instant::now()));
++                        entry.0 = entry.0.saturating_add(1);
++                        entry.1 = Instant::now();
++                    }
++                    tracing::warn!(?server, ?error, "tcp stun bind request failed");
++                }
+             }
+         }
+         anyhow::bail!("no TCP STUN mapping found")
+     }
+ 
+     fn update_stun_info(&self) {
++        self.tcp_server_cooldown.lock().unwrap().clear();
+         self.redetect_notify.notify_waiters();
+     }
+ }
+diff --git a/easytier-core/src/gateway/dataplane/error.rs b/easytier-core/src/gateway/dataplane/error.rs
+index d74d9ee..c2d5288 100644
+--- a/easytier-core/src/gateway/dataplane/error.rs
++++ b/easytier-core/src/gateway/dataplane/error.rs
+@@ -107,8 +107,10 @@ impl From<anyhow::Error> for DataPlaneError {
+         if let Some(error) = error.downcast_ref::<Self>() {
+             return Self::new(error.kind, error.message.clone());
+         }
+-        if let Some(error) = error.downcast_ref::<io::Error>() {
+-            return Self::from(io::Error::new(error.kind(), error.to_string()));
++        for cause in error.chain() {
++            if let Some(io_err) = cause.downcast_ref::<io::Error>() {
++                return Self::from(io::Error::new(io_err.kind(), io_err.to_string()));
++            }
+         }
+         Self::new(DataPlaneErrorKind::Io, format!("{error:#}"))
+     }
+diff --git a/easytier-core/src/gateway/proxy/wrapped_transport.rs b/easytier-core/src/gateway/proxy/wrapped_transport.rs
+index 5128052..612db33 100644
+--- a/easytier-core/src/gateway/proxy/wrapped_transport.rs
++++ b/easytier-core/src/gateway/proxy/wrapped_transport.rs
+@@ -260,13 +260,23 @@ impl WrappedTransportProxyModule {
+                 if let Err(error) = peer_manager.send_msg_for_proxy(packet, peer_id).await
+                     && !matches!(error, Error::Tunnel(TunnelError::BufferFull))
+                 {
+-                    tracing::error!(
+-                        ?error,
+-                        ?transport,
+-                        ?role,
+-                        peer_id,
+-                        "failed to send wrapped transport packet"
+-                    );
++                    if matches!(error, Error::RouteError(_)) {
++                        tracing::debug!(
++                            ?error,
++                            ?transport,
++                            ?role,
++                            peer_id,
++                            "failed to send wrapped transport packet"
++                        );
++                    } else {
++                        tracing::error!(
++                            ?error,
++                            ?transport,
++                            ?role,
++                            peer_id,
++                            "failed to send wrapped transport packet"
++                        );
++                    }
+                 }
+             }
+         });
+diff --git a/easytier-core/src/gateway/socks5/adapter.rs b/easytier-core/src/gateway/socks5/adapter.rs
+index 12429e4..6af2ae5 100644
+--- a/easytier-core/src/gateway/socks5/adapter.rs
++++ b/easytier-core/src/gateway/socks5/adapter.rs
+@@ -103,7 +103,20 @@ async fn handle_socks5_stream<H, S>(
+     };
+     let socket = Socks5Socket::new(stream, Arc::new(config), connector, command_runtime);
+     if let Err(error) = socket.upgrade_to_socks5().await {
+-        tracing::error!(?error, "SOCKS5 session failed");
++        match &error {
++            SocksError::ReplyError(ReplyError::ConnectionRefused) => {
++                tracing::debug!(?error, "SOCKS5 target refused connection");
++            }
++            SocksError::Io(io_err)
++                if matches!(
++                    io_err.kind(),
++                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
++                ) =>
++            {
++                tracing::debug!(?error, "SOCKS5 client closed connection");
++            }
++            _ => tracing::error!(?error, "SOCKS5 session failed"),
++        }
+     }
+ }
+ 
