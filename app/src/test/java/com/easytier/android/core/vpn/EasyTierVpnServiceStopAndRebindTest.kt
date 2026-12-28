@@ -158,9 +158,8 @@ class EasyTierVpnServiceStopAndRebindTest {
         val service = Robolectric.buildService(EasyTierVpnService::class.java).create().get()
         val failingContext =
             object : ContextWrapper(service) {
-                override fun startForegroundService(service: Intent): ComponentName? {
+                override fun startForegroundService(service: Intent): ComponentName? =
                     throw IllegalStateException("background FGS start blocked")
-                }
             }
         try {
             var caught: Throwable? = null
