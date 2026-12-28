@@ -39,6 +39,8 @@ class UpdateChecker internal constructor(
 ) {
     constructor(settingsRepository: SettingsRepository) : this(
         settingsRepository = settingsRepository,
+        currentVersionProvider = { BuildConfig.VERSION_NAME.removePrefix("v").removePrefix("V") },
+        connectionFactory = { it.openConnection() as HttpURLConnection },
     )
 
     /** 应用冷启动时调用：根据频率决定是否执行一次安静检查。 */
