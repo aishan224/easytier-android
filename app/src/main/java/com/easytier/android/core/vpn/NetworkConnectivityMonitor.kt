@@ -5,7 +5,11 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
@@ -105,6 +109,7 @@ internal class NetworkConnectivityMonitor internal constructor(
             appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         private val powerManager =
             appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        private val callbackHandler = Handler(Looper.getMainLooper())
 
         override fun querySystemConnectivity(): ConnectivitySnapshot {
             val cm =
@@ -159,8 +164,19 @@ internal class NetworkConnectivityMonitor internal constructor(
 
         override fun registerNetworkCallback(callback: ConnectivityManager.NetworkCallback) {
             val cm = connectivityManager ?: return
-            runCatching { cm.registerDefaultNetworkCallback(callback) }
-                .onFailure { Log.w(TAG, "注册默认网络监听失败: ${it.message}") }
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    // Android 12+ 上 VPN 宿主 UID 调用 registerDefaultNetworkCallback 可能被自身 VPN 截获，
+                    // 导致收不到底层物理网络（5G -> Wi-Fi）切换；改用带 NOT_VPN 的 best-matching 回调仅追踪最优物理网。
+                    cm.registerBestMatchingNetworkCallback(
+                        physicalInternetNetworkRequest(),
+                        callback,
+                        callbackHandler,
+                    )
+                } else {
+                    cm.registerDefaultNetworkCallback(callback)
+                }
+            }.onFailure { Log.w(TAG, "注册默认网络监听失败: ${it.message}") }
         }
 
         override fun unregisterNetworkCallback(callback: ConnectivityManager.NetworkCallback) {
@@ -666,6 +682,13 @@ internal class NetworkConnectivityMonitor internal constructor(
         internal const val HANDOFF_DEBOUNCE_MS = 350L
         internal const val WIFI_SWITCH_STABLE_DELAY_MS = 2_500L
         private const val DISCOVERY_BURST_MS = 15_000L
+
+        internal fun physicalInternetNetworkRequest(): NetworkRequest =
+            NetworkRequest
+                .Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
 
         internal fun isPhysicalDefaultCapabilities(caps: NetworkCapabilities): Boolean =
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&

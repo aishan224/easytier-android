@@ -364,6 +364,17 @@ class VpnMeterednessPolicyTest {
             harness.service.syncUnderlyingNetworks()
             newCallback.onCapabilitiesChanged(wifi, wifiCaps)
             assertEquals(listOf(listOf(wifi), listOf(wifi)), harness.vpnShadow.calls)
+
+            // When activeNetwork points to self VPN (no NOT_VPN), sync preserves tracked physical network.
+            val selfVpn = ShadowNetwork.newInstance(402)
+            val selfVpnCaps =
+                ShadowNetworkCapabilities.newInstance().apply {
+                    Shadows.shadowOf(this).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                }
+            harness.cmShadow.setNetworkCapabilities(selfVpn, selfVpnCaps)
+            harness.cmShadow.activeNetworkOverride = selfVpn
+            harness.service.syncUnderlyingNetworks()
+            assertEquals(listOf(listOf(wifi), listOf(wifi)), harness.vpnShadow.calls)
         } finally {
             harness.close()
         }

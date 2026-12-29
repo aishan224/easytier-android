@@ -11,6 +11,8 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -467,7 +469,15 @@ class EasyTierVpnService : VpnService() {
             }
         val registered =
             runCatching {
-                cm.registerDefaultNetworkCallback(callback)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    cm.registerBestMatchingNetworkCallback(
+                        NetworkConnectivityMonitor.physicalInternetNetworkRequest(),
+                        callback,
+                        Handler(Looper.getMainLooper()),
+                    )
+                } else {
+                    cm.registerDefaultNetworkCallback(callback)
+                }
                 true
             }.onFailure { err ->
                 val msg = "注册默认网络回调失败，回退静态计费状态: ${err.message}"
@@ -595,16 +605,28 @@ class EasyTierVpnService : VpnService() {
             } else {
                 null
             }
+        val targetNetwork: Network?
         val epoch =
             synchronized(networkCallbackLock) {
                 if (stopped) return
-                activePhysicalNetwork = physicalNetwork
-                if (!shouldApplyUnderlyingNetwork(appliedUnderlyingState, physicalNetwork)) return
+                val resolved =
+                    if (physicalNetwork != null) {
+                        physicalNetwork
+                    } else if (activeNetwork != null && activePhysicalNetwork != null) {
+                        // activeNetwork 指向自身 VPN（缺少 NOT_VPN）时保留回调已追踪到的物理网络，
+                        // 避免新建/热重建 TUN 后把物理底层网络误清空。
+                        activePhysicalNetwork
+                    } else {
+                        null
+                    }
+                activePhysicalNetwork = resolved
+                targetNetwork = resolved
+                if (!shouldApplyUnderlyingNetwork(appliedUnderlyingState, resolved)) return
                 underlyingStateEpoch
             }
         if (hasActiveTun()) {
             applyUnderlyingNetworks(
-                targetNetwork = physicalNetwork,
+                targetNetwork = targetNetwork,
                 expectedEpoch = epoch,
             )
         }

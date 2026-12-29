@@ -8,6 +8,8 @@ import android.net.LinkProperties
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.RouteInfo
+import android.os.Build
+import android.os.Handler
 import com.easytier.android.R
 import com.easytier.android.core.engine.EasyTierEngine
 import com.easytier.android.data.model.NetworkConfig
@@ -58,12 +60,25 @@ class NetworkConnectivityMonitorTest {
     @Implements(ConnectivityManager::class)
     class RecordingConnectivityManagerShadow : ShadowConnectivityManager() {
         val defaultCallbackCalls = AtomicInteger(0)
+        val bestMatchingCallbackCalls = AtomicInteger(0)
+        val bestMatchingRequests = mutableListOf<NetworkRequest>()
         val requestCallbackCalls = AtomicInteger(0)
 
         @Implementation
         override fun registerDefaultNetworkCallback(networkCallback: ConnectivityManager.NetworkCallback) {
             defaultCallbackCalls.incrementAndGet()
             super.registerDefaultNetworkCallback(networkCallback)
+        }
+
+        @Implementation(minSdk = Build.VERSION_CODES.S)
+        override fun registerBestMatchingNetworkCallback(
+            request: NetworkRequest,
+            networkCallback: ConnectivityManager.NetworkCallback,
+            handler: Handler,
+        ) {
+            bestMatchingCallbackCalls.incrementAndGet()
+            bestMatchingRequests.add(request)
+            super.registerBestMatchingNetworkCallback(request, networkCallback, handler)
         }
 
         @Implementation
@@ -417,7 +432,33 @@ class NetworkConnectivityMonitorTest {
 
     @Test
     @Config(shadows = [RecordingConnectivityManagerShadow::class])
-    fun `AndroidSystemBridge uses registerDefaultNetworkCallback instead of registerNetworkCallback`() {
+    fun `AndroidSystemBridge uses registerBestMatchingNetworkCallback with NOT_VPN on API 31+`() {
+        val context = RuntimeEnvironment.getApplication()
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val shadowCm =
+            org.robolectric.shadow.api.Shadow
+                .extract<RecordingConnectivityManagerShadow>(cm)
+
+        val bridge = NetworkConnectivityMonitor.AndroidSystemBridge(context)
+        val callback = object : ConnectivityManager.NetworkCallback() {}
+
+        bridge.registerNetworkCallback(callback)
+
+        assertEquals(1, shadowCm.bestMatchingCallbackCalls.get())
+        assertEquals(0, shadowCm.defaultCallbackCalls.get())
+        assertEquals(0, shadowCm.requestCallbackCalls.get())
+        val req = shadowCm.bestMatchingRequests.single()
+        assertTrue(req.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
+        assertTrue(req.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN))
+        assertTrue(shadowCm.networkCallbacks.contains(callback))
+
+        bridge.unregisterNetworkCallback(callback)
+        assertFalse(shadowCm.networkCallbacks.contains(callback))
+    }
+
+    @Test
+    @Config(sdk = [30], shadows = [RecordingConnectivityManagerShadow::class])
+    fun `AndroidSystemBridge falls back to registerDefaultNetworkCallback below API 31`() {
         val context = RuntimeEnvironment.getApplication()
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val shadowCm =
@@ -430,6 +471,7 @@ class NetworkConnectivityMonitorTest {
         bridge.registerNetworkCallback(callback)
 
         assertEquals(1, shadowCm.defaultCallbackCalls.get())
+        assertEquals(0, shadowCm.bestMatchingCallbackCalls.get())
         assertEquals(0, shadowCm.requestCallbackCalls.get())
         assertTrue(shadowCm.networkCallbacks.contains(callback))
 
