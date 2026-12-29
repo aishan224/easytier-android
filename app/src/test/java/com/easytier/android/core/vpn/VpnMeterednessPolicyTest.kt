@@ -369,12 +369,45 @@ class VpnMeterednessPolicyTest {
             val selfVpn = ShadowNetwork.newInstance(402)
             val selfVpnCaps =
                 ShadowNetworkCapabilities.newInstance().apply {
-                    Shadows.shadowOf(this).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                    val shadow = Shadows.shadowOf(this)
+                    shadow.removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    shadow.addTransportType(NetworkCapabilities.TRANSPORT_VPN)
                 }
             harness.cmShadow.setNetworkCapabilities(selfVpn, selfVpnCaps)
             harness.cmShadow.activeNetworkOverride = selfVpn
             harness.service.syncUnderlyingNetworks()
             assertEquals(listOf(listOf(wifi), listOf(wifi)), harness.vpnShadow.calls)
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `syncUnderlyingNetworks waits for physical callback on self VPN and rejects TRANSPORT_VPN`() {
+        val harness = createServiceHarness()
+        try {
+            val callback = harness.activateTun()
+            val selfVpn = ShadowNetwork.newInstance(403)
+            val selfVpnWithDefaultNotVpn =
+                ShadowNetworkCapabilities.newInstance().apply {
+                    Shadows.shadowOf(this).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                }
+            assertFalse(
+                EasyTierVpnService.isPhysicalNetwork(
+                    EasyTierVpnService.inspectNetworkCapabilities(selfVpnWithDefaultNotVpn),
+                ),
+            )
+            harness.cmShadow.setNetworkCapabilities(selfVpn, selfVpnWithDefaultNotVpn)
+            harness.cmShadow.activeNetworkOverride = selfVpn
+
+            // Cold start before callback delivers a physical network: do not clear underlying networks to empty.
+            harness.service.syncUnderlyingNetworks()
+            assertTrue(harness.vpnShadow.calls.isEmpty())
+
+            // Once best-matching callback delivers physical Wi-Fi, it applies normally.
+            val (wifi, wifiCaps) = createPhysicalNetwork(404, unmetered = true, harness.cmShadow)
+            callback.onCapabilitiesChanged(wifi, wifiCaps)
+            assertEquals(listOf(listOf(wifi)), harness.vpnShadow.calls)
         } finally {
             harness.close()
         }

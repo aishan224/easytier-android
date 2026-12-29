@@ -605,6 +605,7 @@ class EasyTierVpnService : VpnService() {
             } else {
                 null
             }
+        val activeIsNonPhysicalVpn = activeNetwork != null && !isPhysicalNetwork(activeCaps)
         val targetNetwork: Network?
         val epoch =
             synchronized(networkCallbackLock) {
@@ -612,10 +613,10 @@ class EasyTierVpnService : VpnService() {
                 val resolved =
                     if (physicalNetwork != null) {
                         physicalNetwork
-                    } else if (activeNetwork != null && activePhysicalNetwork != null) {
-                        // activeNetwork 指向自身 VPN（缺少 NOT_VPN）时保留回调已追踪到的物理网络，
-                        // 避免新建/热重建 TUN 后把物理底层网络误清空。
-                        activePhysicalNetwork
+                    } else if (activeIsNonPhysicalVpn) {
+                        // activeNetwork 指向自身或其他 VPN（缺少 NOT_VPN）时保留回调已追踪到的物理网络；
+                        // 若回调尚未送达则等待回调，避免冷启动重建 TUN 后误清空底层网络。
+                        activePhysicalNetwork ?: return
                     } else {
                         null
                     }
@@ -950,7 +951,7 @@ class EasyTierVpnService : VpnService() {
         internal fun inspectNetworkCapabilities(capabilities: NetworkCapabilities?): PhysicalNetworkCapabilities? {
             if (capabilities == null) return null
             return PhysicalNetworkCapabilities(
-                hasNotVpn = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN),
+                hasNotVpn = NetworkConnectivityMonitor.isPhysicalDefaultCapabilities(capabilities),
                 hasNotMetered = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
             )
         }
